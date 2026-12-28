@@ -587,7 +587,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    pub(crate) fn with_empty_env(test_name: &str, variable: &str, check: impl FnOnce()) {
+    pub(crate) fn with_empty_env(test_name: &str, variables: &[&str], check: impl FnOnce()) {
         if std::env::var_os("BTOPRS_EMPTY_ENV_TEST_CHILD").is_some() {
             check();
             return;
@@ -595,7 +595,7 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test_name, "--nocapture"])
             .env("BTOPRS_EMPTY_ENV_TEST_CHILD", "1")
-            .env(variable, "")
+            .envs(variables.iter().map(|name| (name, "")))
             .output()
             .unwrap();
         assert!(

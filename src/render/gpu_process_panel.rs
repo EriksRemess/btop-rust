@@ -79,7 +79,10 @@ impl GpuProcessPanel {
                 .filter(|process| matches_process_filter(process, filter))
                 .collect()
         };
-        sort_process_group(&mut processes, sort, reversed);
+        restore_process_order(&mut processes, &self.visible);
+        if !tree {
+            sort_process_group(&mut processes, sort, reversed);
+        }
         let pids: HashSet<_> = processes.iter().map(|process| process.pid).collect();
         let parents = processes
             .iter()
@@ -113,30 +116,31 @@ impl GpuProcessPanel {
         self.scrollbar = None;
     }
 
-    pub fn update(&mut self, current: &[ProcessSample], config: &Config, cores: usize) {
+    pub fn update(
+        &mut self,
+        current: &[ProcessSample],
+        identities: &HashMap<u32, Option<u128>>,
+        config: &Config,
+        cores: usize,
+    ) {
+        if !config.gpu_processes_shown() {
+            return;
+        }
         let keep_usage = config.bool_value("keep_dead_proc_usage").unwrap_or(false);
-        let identities: HashMap<_, _> = current
+        let gone: HashSet<_> = self
+            .processes
             .iter()
-            .map(|process| (process.pid, process.start_time))
+            .filter(|previous| identities.get(&previous.pid) != Some(&previous.start_time))
+            .map(|previous| previous.pid)
             .collect();
-        let same_process = |pid| {
-            self.processes
-                .iter()
-                .find(|process| process.pid == pid)
-                .is_some_and(|previous| {
-                    identities
-                        .get(&pid)
-                        .is_some_and(|start| *start == previous.start_time)
-                })
-        };
-        if self.selected_pid().is_some_and(|pid| !same_process(pid)) {
+        if self.selected_pid().is_some_and(|pid| gone.contains(&pid)) {
             self.has_selection = false;
         }
-        if self.followed.is_some_and(|pid| !same_process(pid)) {
+        if self.followed.is_some_and(|pid| gone.contains(&pid)) {
             self.followed = None;
         }
-        self.collapsed.retain(|pid| same_process(*pid));
-        self.cpu_histories.retain(|pid, _| same_process(*pid));
+        self.collapsed.retain(|pid| !gone.contains(pid));
+        self.cpu_histories.retain(|pid, _| !gone.contains(pid));
         if self.detail.as_ref().is_some_and(|detail| {
             identities
                 .get(&detail.pid)
@@ -148,7 +152,7 @@ impl GpuProcessPanel {
         }
         if self.paused {
             for process in &mut self.processes {
-                if identities.get(&process.pid) != Some(&process.start_time) {
+                if gone.contains(&process.pid) {
                     process.state = 'X';
                     if !keep_usage {
                         process.cpu = 0.0;
@@ -165,7 +169,8 @@ impl GpuProcessPanel {
             }
         } else {
             self.processes = current.to_vec();
-            let gpu_pids = gpu_process_filter(current, self.tree);
+            let gpu_pids =
+                gpu_process_filter(current, config.bool_value("gpu_proc_tree").unwrap_or(false));
             self.cpu_histories.retain(|pid, _| gpu_pids.contains(pid));
             for process in current
                 .iter()
@@ -193,7 +198,7 @@ impl GpuProcessPanel {
             } else {
                 detail.state = 'X';
             }
-            if !matches!(detail.state, 'X' | 'x') {
+            if !self.paused && !matches!(detail.state, 'X' | 'x') {
                 let cpu = if config.process_per_core {
                     detail.cpu
                 } else {
@@ -352,7 +357,7 @@ impl AppState {
                     }
                 }
             }
-            Key::Char(' ' | '+' | '-' | '=') if self.gpu_process_panel.tree => {
+            Key::Char(' ' | '+' | '-' | '=') if self.tree_selection_active() => {
                 if let Some(pid) = self.gpu_process_panel.selected_pid() {
                     match key {
                         Key::Char('+') | Key::Char('=') => {
@@ -410,7 +415,8 @@ impl AppState {
             ProcessControlAction::Reverse => self.config.flip_value("gpu_proc_reversed"),
             ProcessControlAction::Tree => self.config.flip_value("gpu_proc_tree"),
             ProcessControlAction::Pause => {
-                self.gpu_process_panel.paused = !self.gpu_process_panel.paused
+                self.gpu_process_panel.paused.toggle();
+                self.collection_requested |= !self.gpu_process_panel.paused;
             }
             ProcessControlAction::PerCore => self.activate_process_control(action),
             ProcessControlAction::Follow => {
@@ -582,6 +588,36 @@ pub(super) fn draw_gpu_process_panel(
     panel.tree = app.config.bool_value("gpu_proc_tree").unwrap_or(false);
     let reversed = app.config.bool_value("gpu_proc_reversed").unwrap_or(false);
     let sort = sorting(&app.config);
+    let listed: Vec<_> = processes
+        .rows
+        .iter()
+        .map(|(process, depth)| (process, *depth))
+        .collect();
+    let parents = &processes.parents;
+    let previous = panel
+        .followed
+        .filter(|_| !panel.paused)
+        .or(panel.selected_pid());
+    panel.visible = listed.iter().map(|(process, _)| process.pid).collect();
+    if let Some(pid) = previous {
+        if let Some(index) = panel.visible.iter().position(|entry| *entry == pid) {
+            panel.selected = index;
+        } else {
+            panel.has_selection = false;
+            panel.followed = None;
+        }
+    }
+    panel.rows = area.h.saturating_sub(detail_offset + 3).max(1);
+    panel.offset = panel.offset.min(listed.len().saturating_sub(panel.rows));
+    panel.selected = panel.selected.min(listed.len().saturating_sub(1));
+    if panel.has_selection || (!panel.paused && panel.followed.is_some()) {
+        if panel.selected < panel.offset {
+            panel.offset = panel.selected;
+        } else if panel.selected >= panel.offset + panel.rows {
+            panel.offset = panel.selected + 1 - panel.rows;
+        }
+    }
+
     panel.controls.push(ProcessControlHitbox {
         y: controls_y,
         start: area.x + 3,
@@ -598,6 +634,7 @@ pub(super) fn draw_gpu_process_panel(
             ProcessDetailContext {
                 config: &app.config,
                 sample: &app.sample,
+                processes: &panel.processes,
                 cpu_history: &panel.detail_cpu_history,
                 memory_history: &panel.detail_memory_history,
                 has_selection: panel.has_selection,
@@ -629,32 +666,6 @@ pub(super) fn draw_gpu_process_panel(
         },
         &mut panel.controls,
     );
-    let listed: Vec<_> = processes
-        .rows
-        .iter()
-        .map(|(process, depth)| (process, *depth))
-        .collect();
-    let parents = &processes.parents;
-    let previous = panel.followed.or(panel.selected_pid());
-    panel.visible = listed.iter().map(|(process, _)| process.pid).collect();
-    if let Some(pid) = previous {
-        if let Some(index) = panel.visible.iter().position(|entry| *entry == pid) {
-            panel.selected = index;
-        } else {
-            panel.has_selection = false;
-            panel.followed = None;
-        }
-    }
-    panel.rows = area.h.saturating_sub(detail_offset + 3).max(1);
-    panel.offset = panel.offset.min(listed.len().saturating_sub(panel.rows));
-    panel.selected = panel.selected.min(listed.len().saturating_sub(1));
-    if panel.has_selection || panel.followed.is_some() {
-        if panel.selected < panel.offset {
-            panel.offset = panel.selected;
-        } else if panel.selected >= panel.offset + panel.rows {
-            panel.offset = panel.selected + 1 - panel.rows;
-        }
-    }
     draw_gpu_process_rows(
         canvas,
         area,

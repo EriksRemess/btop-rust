@@ -372,12 +372,7 @@ impl Collector {
         let collect_gpu_processes =
             config.gpu_processes_shown() || detailed_pids.iter().any(Option::is_some);
         let gpus = self.gpus.collect(config, collect_gpu_processes, &processes);
-        crate::process_gpu::attach(&mut processes, &gpus, |pid| {
-            fs::read(format!("/proc/{pid}/stat"))
-                .ok()
-                .and_then(|stat| parse_process_stat(pid, &stat))
-                .map(|process| u128::from(process.start_ticks))
-        });
+        crate::process_gpu::attach(&mut processes, &gpus, process_start_time);
         collection_times_us[4] = elapsed_us(started);
         collection_times_us[5] = elapsed_us(collection_started);
         Ok(Sample {
@@ -662,7 +657,7 @@ impl Collector {
         let mut next_ticks = HashMap::new();
         let mut result = Vec::new();
         let clock_ticks = clock_ticks() as f64;
-        let uptime_ticks = read_uptime() * clock_ticks;
+        let uptime_ticks = read_uptime(&root.join("uptime")) * clock_ticks;
         let page_size = page_size();
         for entry in entries.flatten() {
             let Some(pid) = entry
@@ -672,7 +667,8 @@ impl Collector {
             else {
                 continue;
             };
-            let Ok(stat) = fs::read(entry.path().join("stat")) else {
+            let path = entry.path();
+            let Ok(stat) = fs::read(path.join("stat")) else {
                 continue;
             };
             let Some(raw) = parse_process_stat(pid, &stat) else {
@@ -697,7 +693,7 @@ impl Collector {
             let elapsed_ticks = (uptime_ticks - raw.start_ticks as f64).max(1.0);
             let cumulative_cpu = ticks as f64 * 100.0 / elapsed_ticks;
             let elapsed_seconds = (elapsed_ticks / clock_ticks) as u64;
-            let status = fs::read(entry.path().join("status")).unwrap_or_default();
+            let status = fs::read(path.join("status")).unwrap_or_default();
             let uid = String::from_utf8_lossy(&status).lines().find_map(|line| {
                 line.strip_prefix("Uid:")?
                     .split_whitespace()
@@ -706,20 +702,24 @@ impl Collector {
                     .ok()
             });
             let stat_memory = raw.rss_pages.saturating_mul(page_size);
-            let memory = if detailed_pids.contains(&Some(pid))
-                && config.bool_value("proc_info_smaps").unwrap_or(false)
-            {
-                read_smaps_rss(&entry.path().join("smaps")).unwrap_or(stat_memory)
-            } else if total_memory > 0 && stat_memory >= total_memory {
-                read_statm_rss(&entry.path().join("statm"), page_size).unwrap_or(stat_memory)
+            let detailed = detailed_pids.contains(&Some(pid));
+            let smaps = if detailed && config.bool_value("proc_info_smaps").unwrap_or(false) {
+                read_smaps_rss(&path.join("smaps"))
             } else {
-                stat_memory
+                None
             };
-            let command = fs::File::open(entry.path().join("cmdline"))
+            let memory = smaps.unwrap_or_else(|| {
+                if total_memory > 0 && stat_memory >= total_memory {
+                    read_statm_rss(&path.join("statm"), page_size).unwrap_or(stat_memory)
+                } else {
+                    stat_memory
+                }
+            });
+            let command = fs::File::open(path.join("cmdline"))
                 .and_then(read_process_command)
                 .unwrap_or_default();
-            let (read_bytes, write_bytes) = if detailed_pids.contains(&Some(pid)) {
-                read_process_io(pid)
+            let (read_bytes, write_bytes) = if detailed {
+                read_process_io(&path.join("io"))
             } else {
                 (0, 0)
             };
@@ -755,6 +755,20 @@ impl Collector {
     }
 }
 
+pub fn process_start_time(pid: u32) -> Option<u128> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+        Some(u128::from(parse_process_stat(pid, &stat)?.start_ticks))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::process_start_time(pid)
+    }
+    #[cfg(windows)]
+    windows::process_start_time(pid)
+}
+
 fn elapsed_us(started: Instant) -> u64 {
     started.elapsed().as_micros().min(u64::MAX as u128) as u64
 }
@@ -770,14 +784,18 @@ fn read_process_command(reader: impl Read) -> std::io::Result<String> {
 }
 
 fn read_smaps_rss(path: &Path) -> Option<u64> {
-    let text = fs::read_to_string(path).ok()?;
-    let kibibytes = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("Rss:"))
-        .filter_map(|value| value.split_whitespace().next())
-        .filter_map(|value| value.parse::<u64>().ok())
-        .sum::<u64>();
-    (kibibytes > 0).then_some(kibibytes.saturating_mul(1024))
+    let bytes = fs::read(path).ok()?;
+    let kibibytes = bytes
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| line.strip_prefix(b"Rss:"))
+        .try_fold(0_u64, |sum, value| {
+            let number = std::str::from_utf8(value)
+                .ok()?
+                .split_ascii_whitespace()
+                .next()?;
+            sum.checked_add(number.parse::<u64>().ok()?)
+        })?;
+    kibibytes.checked_mul(1024).filter(|bytes| *bytes != 0)
 }
 
 fn read_statm_rss(path: &Path, page_size: u64) -> Option<u64> {
@@ -790,8 +808,8 @@ fn read_statm_rss(path: &Path, page_size: u64) -> Option<u64> {
         .map(|pages| pages.saturating_mul(page_size))
 }
 
-fn read_process_io(pid: u32) -> (u64, u64) {
-    let text = fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
+fn read_process_io(path: &Path) -> (u64, u64) {
+    let text = fs::read_to_string(path).unwrap_or_default();
     let mut read = 0;
     let mut write = 0;
     for line in text.lines() {
@@ -811,20 +829,24 @@ fn read_process_io(pid: u32) -> (u64, u64) {
 fn parse_cpu_ticks(line: &str) -> Option<CpuTicks> {
     let mut fields = line.split_whitespace();
     fields.next()?;
-    let values: Vec<u64> = fields.filter_map(|v| v.parse().ok()).take(10).collect();
-    if values.len() < 4 {
+    let mut values = [0_u64; 10];
+    let mut count = 0;
+    for (target, field) in values.iter_mut().zip(fields) {
+        *target = field.parse().ok()?;
+        count += 1;
+    }
+    if count < 4 {
         return None;
     }
-    let idle = values[3] + values.get(4).copied().unwrap_or(0);
-    let total: u64 = values.iter().take(8).sum();
-    let mut field_values = [0; 10];
-    for (target, value) in field_values.iter_mut().zip(values) {
-        *target = value;
-    }
+    let total = values[..8]
+        .iter()
+        .copied()
+        .try_fold(0_u64, u64::checked_add)?;
+    let idle = values[3] + values[4];
     Some(CpuTicks {
-        busy: total.saturating_sub(idle),
+        busy: total - idle,
         total,
-        fields: field_values,
+        fields: values,
     })
 }
 
@@ -871,8 +893,17 @@ struct RawProcess {
     kernel_thread: bool,
 }
 
-fn parse_process_stat(_pid: u32, stat: &[u8]) -> Option<RawProcess> {
+fn parse_process_stat(pid: u32, stat: &[u8]) -> Option<RawProcess> {
     let open = stat.iter().position(|byte| *byte == b'(')?;
+    if std::str::from_utf8(&stat[..open])
+        .ok()?
+        .trim_end()
+        .parse::<u32>()
+        .ok()?
+        != pid
+    {
+        return None;
+    }
     let close = stat.iter().rposition(|byte| *byte == b')')?;
     let name = String::from_utf8_lossy(stat.get(open + 1..close)?).into_owned();
     let rest: Vec<&str> = std::str::from_utf8(stat.get(close + 1..)?)
@@ -1593,11 +1624,7 @@ fn read_thermal_zone_fallback(root: &Path) -> Option<(f64, f64)> {
         {
             continue;
         }
-        let Some(temp) = fs::read_to_string(entry.path().join("temp"))
-            .ok()
-            .and_then(|value| value.trim().parse::<f64>().ok())
-            .map(|value| value / 1000.0)
-        else {
+        let Some(temp) = read_number(entry.path().join("temp")).map(|value| value / 1000.0) else {
             continue;
         };
         let kind = fs::read_to_string(entry.path().join("type"))
@@ -1823,16 +1850,16 @@ fn read_battery_at(root: &Path, selected: &str) -> Option<BatterySample> {
         .or_else(|| batteries.iter().find(|(_, kind, _)| kind == "Battery"))
         .or_else(|| batteries.first())?;
 
-    let energy_now = read_number(path.join("energy_now"));
-    let energy_full =
-        read_number(path.join("energy_full")).filter(|value| value.is_finite() && *value > 0.0);
-    let charge_now = read_number(path.join("charge_now"));
-    let charge_full =
-        read_number(path.join("charge_full")).filter(|value| value.is_finite() && *value > 0.0);
-    let power_now = read_number(path.join("power_now")).filter(|value| *value >= 0.0);
-    let current_now = read_number(path.join("current_now")).filter(|value| *value >= 0.0);
-    let voltage_now = read_number(path.join("voltage_now")).filter(|value| *value >= 0.0);
-    let percent = read_number(path.join("capacity"))
+    let reading = |name: &str| read_number(path.join(name)).filter(|value| *value >= 0.0);
+    let energy_now = reading("energy_now");
+    let energy_full = reading("energy_full").filter(|value| *value > 0.0);
+    let charge_now = reading("charge_now");
+    let charge_full = reading("charge_full").filter(|value| *value > 0.0);
+    let power_now = reading("power_now");
+    let current_now = reading("current_now");
+    let voltage_now = reading("voltage_now");
+    let percent = reading("capacity")
+        .filter(|value| *value <= 100.0)
         .or_else(|| Some(energy_now? * 100.0 / energy_full?))
         .or_else(|| Some(charge_now? * 100.0 / charge_full?))?
         .round()
@@ -1849,32 +1876,29 @@ fn read_battery_at(root: &Path, selected: &str) -> Option<BatterySample> {
             status = "discharging".into();
         }
     }
-    let positive_power = power_now.filter(|power| *power > 0.0);
-    let positive_current = current_now.filter(|current| *current > 0.0);
-    let seconds = match status.as_str() {
-        "charging" => energy_full
-            .zip(energy_now)
-            .zip(positive_power)
-            .map(|((full, now), power)| ((full - now).max(0.0) / power * 3600.0) as u64)
+    let estimate = |now: Option<f64>, full: Option<f64>, rate: Option<f64>| {
+        let amount = if status == "charging" {
+            full? - now?
+        } else {
+            now?
+        };
+        let seconds = amount / rate.filter(|rate| *rate > 0.0)? * 3600.0;
+        (seconds.is_finite() && seconds >= 1.0).then_some(seconds as u64)
+    };
+    let seconds = if status == "full" {
+        None
+    } else {
+        estimate(energy_now, energy_full, power_now)
+            .or_else(|| estimate(charge_now, charge_full, current_now))
             .or_else(|| {
-                charge_full
-                    .zip(charge_now)
-                    .zip(positive_current)
-                    .map(|((full, now), current)| ((full - now).max(0.0) / current * 3600.0) as u64)
+                let names = if status == "charging" {
+                    ["time_to_full_now", "time_to_full_avg"]
+                } else {
+                    ["time_to_empty_now", "time_to_empty_avg"]
+                };
+                power_supply_time(path, &names)
             })
-            .or_else(|| power_supply_time(path, &["time_to_full_now", "time_to_full_avg"])),
-        "full" => None,
-        _ => energy_now
-            .zip(positive_power)
-            .map(|(energy, power)| (energy / power * 3600.0) as u64)
-            .or_else(|| {
-                charge_now
-                    .zip(positive_current)
-                    .map(|(charge, current)| (charge / current * 3600.0) as u64)
-            })
-            .or_else(|| power_supply_time(path, &["time_to_empty_now", "time_to_empty_avg"])),
-    }
-    .filter(|seconds| *seconds > 0);
+    };
     let watts = power_now
         .map(|microwatts| microwatts / 1_000_000.0)
         .or_else(|| Some(current_now? * voltage_now? / 1_000_000_000_000.0));
@@ -1902,9 +1926,7 @@ fn power_supply_online(root: &Path) -> Option<f64> {
 fn power_supply_time(path: &Path, names: &[&str]) -> Option<u64> {
     names
         .iter()
-        .find_map(|name| {
-            read_number(path.join(name)).filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-        })
+        .find_map(|name| read_number(path.join(name)).filter(|seconds| *seconds >= 1.0))
         .map(|seconds| seconds as u64)
 }
 
@@ -1971,7 +1993,12 @@ fn parse_cpu_list(text: &str) -> Option<HashSet<usize>> {
 }
 
 fn read_number(path: impl AsRef<Path>) -> Option<f64> {
-    fs::read_to_string(path).ok()?.trim().parse().ok()
+    fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
 }
 
 fn read_users() -> HashMap<u32, String> {
@@ -1993,8 +2020,8 @@ fn clock_ticks() -> u64 {
     system_value(SC_CLK_TCK).max(1) as u64
 }
 
-fn read_uptime() -> f64 {
-    fs::read_to_string("/proc/uptime")
+fn read_uptime(path: &Path) -> f64 {
+    fs::read_to_string(path)
         .ok()
         .and_then(|value| value.split_whitespace().next()?.parse().ok())
         .unwrap_or(0.0)
@@ -2142,6 +2169,13 @@ mod tests {
     }
 
     #[test]
+    fn cpu_ticks_reject_bad_fields_and_overflow_without_shifting_columns() {
+        assert!(parse_cpu_ticks("cpu 1 bad 3 4 5 6").is_none());
+        assert!(parse_cpu_ticks("cpu 1 1 1 18446744073709551615 1").is_none());
+        assert!(parse_cpu_ticks("cpu 18446744073709551615 1 0 0").is_none());
+    }
+
+    #[test]
     fn cpu_usage_stays_bounded_when_iowait_decreases() {
         let ticks = |text| parse_cpu_stat(text).unwrap()[0].unwrap();
         let first = ticks("cpu 100 0 0 100 100 0 0 0 0 0\n");
@@ -2170,6 +2204,43 @@ mod tests {
         )
         .unwrap();
         fs::write(path.join("status"), "Uid:\t1234\t1234\t1234\t1234\n").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_details_use_the_same_procfs_and_keep_memory_fallbacks() {
+        let root = std::env::temp_dir().join(format!("btoprs-detail-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = std::mem::DropGuard::new(root, |root| fs::remove_dir_all(root).unwrap());
+        let mut config = Config::default();
+        config.set_value("shown_gpus", "");
+        config.set_value("proc_info_smaps", "true");
+        let mut collector = Collector::new(&config).unwrap();
+        process_fixture(&root, 42, 1, 0, 100, 10);
+        fs::write(root.join("uptime"), "30.0 0.0\n").unwrap();
+        fs::write(root.join("42/io"), "read_bytes: 4321\nwrite_bytes: 9876\n").unwrap();
+        let path = root.join("42/stat");
+        let stat = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{} 99", stat.rsplit_once(' ').unwrap().0)).unwrap();
+        fs::write(root.join("42/statm"), "10 3 0\n").unwrap();
+        let processes = collector
+            .collect_processes_at(&root, 100, 1, page_size() * 10, &config, [None, Some(42)])
+            .unwrap();
+        let process = &processes[0];
+        assert_eq!(
+            (
+                process.read_bytes,
+                process.write_bytes,
+                process.memory,
+                process.elapsed_seconds
+            ),
+            (
+                4321,
+                9876,
+                page_size() * 3,
+                (30.0 - 10.0 / clock_ticks() as f64) as u64
+            )
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2372,6 +2443,7 @@ mod tests {
         let parsed = parse_process_stat(42, stat).unwrap();
         assert_eq!(parsed.name, "a process name");
         assert_eq!(parsed.parent, 1);
+        assert!(parse_process_stat(43, stat).is_none());
     }
 
     #[test]
@@ -2597,6 +2669,38 @@ mod tests {
     }
 
     #[test]
+    fn invalid_battery_readings_do_not_hide_valid_fallbacks() {
+        let root =
+            std::env::temp_dir().join(format!("btoprs-battery-fallback-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = std::mem::DropGuard::new(root, |root| fs::remove_dir_all(root).unwrap());
+        let battery = root.join("BAT0");
+        fs::create_dir(&battery).unwrap();
+        for (name, value) in [
+            ("type", "Battery"),
+            ("status", "Discharging"),
+            ("capacity", "-1"),
+            ("energy_now", "NaN"),
+            ("energy_full", "5000"),
+            ("power_now", "inf"),
+            ("charge_now", "2500000"),
+            ("charge_full", "5000000"),
+            ("current_now", "1000000"),
+            ("voltage_now", "12000000"),
+        ] {
+            fs::write(battery.join(name), value).unwrap();
+        }
+        let sample = read_battery_at(&root, "Auto").unwrap();
+        assert_eq!(sample.percent, 50);
+        assert_eq!(sample.seconds, Some(9000));
+        assert_eq!(sample.watts, Some(12.0));
+        fs::write(battery.join("status"), "Charging").unwrap();
+        fs::write(battery.join("charge_now"), "5000000").unwrap();
+        fs::write(battery.join("time_to_full_now"), "180").unwrap();
+        assert_eq!(read_battery_at(&root, "Auto").unwrap().seconds, Some(180));
+    }
+
+    #[test]
     fn battery_time_uses_average_when_current_estimate_is_unavailable() {
         let root = std::env::temp_dir().join(format!("btoprs-battery-time-{}", std::process::id()));
         let cleanup = std::mem::DropGuard::new(root, |root| {
@@ -2654,6 +2758,14 @@ mod tests {
         .unwrap();
 
         assert_eq!(read_smaps_rss(&path), Some(19 * 1024));
+
+        fs::write(&path, b"1000-2000 r--p 0 0:0 0 /tmp/\xff\nRss: 12 kB\n").unwrap();
+        assert_eq!(read_smaps_rss(&path), Some(12 * 1024));
+
+        for invalid in ["Rss: invalid kB", "Rss: 18446744073709551615 kB"] {
+            fs::write(&path, invalid).unwrap();
+            assert_eq!(read_smaps_rss(&path), None);
+        }
 
         fs::remove_file(path).unwrap();
     }

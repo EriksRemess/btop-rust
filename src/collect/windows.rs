@@ -1194,6 +1194,27 @@ fn ipv4_addresses() -> HashMap<u32, String> {
     addresses
 }
 
+fn process_times(process: Handle) -> Option<(u64, u64)> {
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    let result =
+        unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) };
+    (result != 0).then(|| {
+        (
+            creation.ticks(),
+            kernel.ticks().saturating_add(user.ticks()),
+        )
+    })
+}
+
+pub(super) fn process_start_time(pid: u32) -> Option<u128> {
+    let process =
+        OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+    Some(u128::from(process_times(process.0)?.0))
+}
+
 pub(super) fn collect_processes(
     collector: &mut Collector,
     total_delta: u64,
@@ -1238,24 +1259,9 @@ pub(super) fn collect_processes(
         let mut nice = base_priority_nice(entry.priority_class_base);
         let mut io = (0, 0);
         if let Some(process) = &process {
-            let (mut creation, mut exit, mut kernel, mut user_time) = (
-                FileTime::default(),
-                FileTime::default(),
-                FileTime::default(),
-                FileTime::default(),
-            );
-            if unsafe {
-                GetProcessTimes(
-                    process.0,
-                    &mut creation,
-                    &mut exit,
-                    &mut kernel,
-                    &mut user_time,
-                )
-            } != 0
-            {
-                ticks = kernel.ticks().saturating_add(user_time.ticks());
-                creation_ticks = creation.ticks();
+            if let Some((start, cpu_ticks)) = process_times(process.0) {
+                ticks = cpu_ticks;
+                creation_ticks = start;
                 got_times = true;
             }
             let mut counters = MaybeUninit::<ProcessMemoryCounters>::zeroed();

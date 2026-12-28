@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::raw::{c_int, c_short, c_uchar, c_uint, c_ulong, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const STDIN: c_int = 0;
 const STDOUT: c_int = 1;
@@ -201,6 +201,7 @@ pub struct Terminal {
     original: Termios,
     active: bool,
     pending: Vec<u8>,
+    sequence_deadline: Option<Instant>,
     mouse_enabled: bool,
     synchronized: bool,
 }
@@ -237,6 +238,7 @@ impl Terminal {
             original,
             active: true,
             pending: Vec::new(),
+            sequence_deadline: None,
             mouse_enabled,
             synchronized,
         };
@@ -324,20 +326,27 @@ impl Terminal {
 
     pub fn read_key(&mut self, timeout: Duration) -> Result<Option<Key>, String> {
         if let Some(key) = take_key(&mut self.pending) {
+            self.sequence_deadline = None;
             return Ok(Some(key));
         }
-        let waiting_for_sequence = !self.pending.is_empty();
         let mut fd = PollFd {
             fd: STDIN,
             events: POLLIN,
             revents: 0,
         };
-        let poll_timeout = if waiting_for_sequence {
-            timeout.min(ESCAPE_SEQUENCE_TIMEOUT)
-        } else {
+        let poll_timeout = if self.pending.is_empty() {
             timeout
+        } else {
+            let now = Instant::now();
+            let deadline = self
+                .sequence_deadline
+                .get_or_insert(now + ESCAPE_SEQUENCE_TIMEOUT);
+            timeout.min(deadline.saturating_duration_since(now))
         };
-        let millis = poll_timeout.as_millis().min(c_int::MAX as u128) as c_int;
+        let millis = poll_timeout
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(c_int::MAX as u128) as c_int;
         let ready = unsafe { poll(&mut fd, 1, millis) };
         if ready < 0 {
             if io::Error::last_os_error().raw_os_error() == Some(4) {
@@ -349,11 +358,14 @@ impl Terminal {
             ));
         }
         if ready == 0 {
-            return Ok(if waiting_for_sequence {
-                take_key_after_sequence_timeout(&mut self.pending)
-            } else {
-                None
-            });
+            if self
+                .sequence_deadline
+                .is_some_and(|end| Instant::now() >= end)
+            {
+                self.sequence_deadline = None;
+                return Ok(take_key_after_sequence_timeout(&mut self.pending));
+            }
+            return Ok(None);
         }
         if fd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
             return Err("terminal input disconnected or unavailable".into());
@@ -370,7 +382,10 @@ impl Terminal {
             }
             self.pending.extend_from_slice(&bytes[..count]);
         }
-        Ok(take_key(&mut self.pending))
+        let key = take_key(&mut self.pending);
+        self.sequence_deadline = (key.is_none() && !self.pending.is_empty())
+            .then(|| Instant::now() + ESCAPE_SEQUENCE_TIMEOUT);
+        Ok(key)
     }
 
     pub fn leave(&mut self) -> Result<(), String> {
@@ -624,6 +639,21 @@ mod tests {
             inherited.c_iflag |= 0x0020 | 0x0080; // ISTRIP and IGNCR.
             assert_eq!(unsafe { tcsetattr(STDIN, TCSANOW, &inherited) }, 0);
             let mut terminal = Terminal::enter(false, false).unwrap();
+            // A collection deadline can leave less than a millisecond to poll.
+            for (prefix, suffix, key) in [
+                (b"\x1b".as_slice(), b"[A".as_slice(), Key::Up),
+                (&[0xc4], &[0x81], Key::Char('ā')),
+            ] {
+                terminal.pending.extend_from_slice(prefix);
+                assert_eq!(terminal.read_key(Duration::ZERO).unwrap(), None);
+                terminal.pending.extend_from_slice(suffix);
+                assert_eq!(terminal.read_key(Duration::ZERO).unwrap(), Some(key));
+            }
+            terminal.pending.push(0x1b);
+            assert_eq!(
+                terminal.read_key(Duration::from_secs(1)).unwrap(),
+                Some(Key::Escape)
+            );
             eprintln!("ready");
             for expected in [Key::Char('ā'), Key::Enter] {
                 let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -693,6 +723,7 @@ mod tests {
                 original: unsafe { std::mem::zeroed() },
                 active: false,
                 pending: Vec::new(),
+                sequence_deadline: None,
                 mouse_enabled: false,
                 synchronized: false,
             };

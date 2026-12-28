@@ -133,6 +133,7 @@ fn log_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("LOCALAPPDATA")
+            .filter(|path| !path.is_empty())
             .map(PathBuf::from)
             .map(|path| path.join("btoprs/btop.log"))
     }
@@ -140,7 +141,11 @@ fn log_path() -> Option<PathBuf> {
     std::env::var_os("XDG_STATE_HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|path| !path.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/state"))
+        })
         .map(|path| path.join("btop.log"))
 }
 
@@ -224,10 +229,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn empty_home_does_not_use_the_working_directory() {
+        crate::tests::with_empty_env(
+            "logger::tests::empty_home_does_not_use_the_working_directory",
+            &["HOME", "XDG_STATE_HOME"],
+            || {
+                assert_eq!(log_path(), None);
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn empty_xdg_uses_home() {
         crate::tests::with_empty_env(
             "logger::tests::empty_xdg_uses_home",
-            "XDG_STATE_HOME",
+            &["XDG_STATE_HOME"],
             || {
                 let home = PathBuf::from(std::env::var_os("HOME").unwrap());
                 assert_eq!(log_path(), Some(home.join(".local/state/btop.log")));

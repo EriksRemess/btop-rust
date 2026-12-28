@@ -212,8 +212,7 @@ impl Config {
             .unwrap_or(config.update_ms)
             .clamp(100, 86_400_000);
         if let Some(value) = values.get("shown_boxes") {
-            config.shown = ["cpu", "mem", "net", "proc"]
-                .map(|name| value.split_whitespace().any(|item| item == name));
+            config.set_value("shown_boxes", value);
         }
         config.process_sort = match string(&values, "proc_sorting").as_deref() {
             Some("memory") => ProcessSort::Memory,
@@ -404,6 +403,18 @@ impl Config {
 
     pub fn set_value(&mut self, key: &str, value: impl Into<String>) {
         let value = value.into();
+        if key == "shown_boxes" {
+            let mut boxes = Vec::new();
+            for name in value.split_whitespace() {
+                let name = panel_name(name).unwrap_or(name);
+                if !boxes.contains(&name) {
+                    boxes.push(name);
+                }
+            }
+            self.shown = ["cpu", "mem", "net", "proc"].map(|name| boxes.contains(&name));
+            self.values.insert(key.to_string(), boxes.join(" "));
+            return;
+        }
         self.values.insert(key.to_string(), value.clone());
         match key {
             "update_ms" => {
@@ -458,10 +469,6 @@ impl Config {
             "cpu_single_graph" => set_bool(&value, &mut self.cpu_single_graph),
             "cpu_invert_lower" => set_bool(&value, &mut self.cpu_invert_lower),
             "clock_format" => self.clock_format = value,
-            "shown_boxes" => {
-                self.shown = ["cpu", "mem", "net", "proc"]
-                    .map(|name| value.split_whitespace().any(|item| item == name));
-            }
             _ => {}
         }
     }
@@ -484,10 +491,7 @@ impl Config {
         } else {
             boxes.push(name.to_string());
         }
-        self.values.insert("shown_boxes".into(), boxes.join(" "));
-        for (index, box_name) in ["cpu", "mem", "net", "proc"].iter().enumerate() {
-            self.shown[index] = boxes.iter().any(|value| value == box_name);
-        }
+        self.set_value("shown_boxes", boxes.join(" "));
     }
 
     pub fn reload(&mut self) -> Result<(), String> {
@@ -552,8 +556,9 @@ impl Config {
     }
 
     fn set_read_only_from(&mut self, path: &Path) {
-        if fs::metadata(path)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().readonly())
+        // Atomic rename would replace a symlink or device with a regular file.
+        if fs::symlink_metadata(path)
+            .is_ok_and(|metadata| !metadata.is_file() || metadata.permissions().readonly())
         {
             self.read_only = true;
             self.warnings.push(format!(
@@ -673,6 +678,7 @@ fn default_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("APPDATA")
+            .filter(|path| !path.is_empty())
             .map(PathBuf::from)
             .map(|path| path.join("btoprs/btoprs.conf"))
     }
@@ -680,7 +686,9 @@ fn default_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("XDG_CONFIG_HOME").filter(|path| !path.is_empty()) {
         Some(PathBuf::from(path).join("btoprs/btoprs.conf"))
     } else {
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config/btoprs/btoprs.conf"))
+        std::env::var_os("HOME")
+            .filter(|path| !path.is_empty())
+            .map(|home| PathBuf::from(home).join(".config/btoprs/btoprs.conf"))
     }
 }
 
@@ -830,13 +838,9 @@ pub(crate) fn valid_config_value(name: &str, value: &str) -> Result<(), String> 
             "cpu direct",
             "cpu lazy",
         ]),
-        "shown_boxes" => value.split_whitespace().all(|item| {
-            matches!(item, "cpu" | "mem" | "net" | "proc" | "gpu_proc")
-                || item
-                    .strip_prefix("gpu")
-                    .and_then(|index| index.parse::<u8>().ok())
-                    .is_some_and(|index| index < 6)
-        }),
+        "shown_boxes" => value
+            .split_whitespace()
+            .all(|item| panel_name(item).is_some()),
         "presets" => value.split_whitespace().all(valid_preset),
         "cpu_core_map" => value.split_whitespace().all(|mapping| {
             mapping.split_once(':').is_some_and(|(cpu, sensor)| {
@@ -845,7 +849,7 @@ pub(crate) fn valid_config_value(name: &str, value: &str) -> Result<(), String> 
         }),
         "io_graph_speeds" => value.split_whitespace().all(|mapping| {
             mapping
-                .split_once(':')
+                .rsplit_once(':')
                 .is_some_and(|(disk, speed)| !disk.is_empty() && speed.parse::<u64>().is_ok())
         }),
         _ => true,
@@ -861,6 +865,18 @@ fn set_bool(value: &str, target: &mut bool) {
     }
 }
 
+fn panel_name(name: &str) -> Option<&str> {
+    match name {
+        "cpu" | "mem" | "net" | "proc" | "gpu_proc" => Some(name),
+        _ => {
+            let index = name.strip_prefix("gpu")?.parse::<usize>().ok()?;
+            ["gpu0", "gpu1", "gpu2", "gpu3", "gpu4", "gpu5"]
+                .get(index)
+                .copied()
+        }
+    }
+}
+
 fn valid_preset(preset: &str) -> bool {
     let boxes: Vec<_> = preset.split(',').collect();
     !boxes.is_empty()
@@ -868,11 +884,7 @@ fn valid_preset(preset: &str) -> bool {
         && boxes.iter().all(|entry| {
             let values: Vec<_> = entry.split(':').collect();
             values.len() == 3
-                && (matches!(values[0], "cpu" | "mem" | "net" | "proc" | "gpu_proc")
-                    || values[0]
-                        .strip_prefix("gpu")
-                        .and_then(|index| index.parse::<u8>().ok())
-                        .is_some_and(|index| index < 6))
+                && panel_name(values[0]).is_some()
                 && matches!(values[1], "0" | "1")
                 && matches!(values[2], "default" | "braille" | "block" | "tty")
         })
@@ -908,10 +920,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn empty_home_does_not_use_the_working_directory() {
+        crate::tests::with_empty_env(
+            "config::tests::empty_home_does_not_use_the_working_directory",
+            &["HOME", "XDG_CONFIG_HOME"],
+            || {
+                assert_eq!(default_path(), None);
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn empty_xdg_uses_home() {
         crate::tests::with_empty_env(
             "config::tests::empty_xdg_uses_home",
-            "XDG_CONFIG_HOME",
+            &["XDG_CONFIG_HOME"],
             || {
                 let home = PathBuf::from(std::env::var_os("HOME").unwrap());
                 assert_eq!(
@@ -1015,6 +1039,27 @@ mod tests {
         assert_eq!(config.update_ms, 3100);
         assert_eq!(Config::load(Some(&destination)).unwrap().update_ms, 3100);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_save_preserves_config_links_and_special_files() {
+        let root = std::env::temp_dir().join(format!("btoprs-config-link-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = std::mem::DropGuard::new(root, |root| fs::remove_dir_all(root).unwrap());
+        let file = root.join("settings");
+        let link = root.join("linked.conf");
+        let original = "update_ms = 1700\n";
+        fs::write(&file, original).unwrap();
+        std::os::unix::fs::symlink("settings", &link).unwrap();
+        let mut config = Config::load(Some(&link)).unwrap();
+        assert_eq!(config.update_ms, 1700);
+        config.update_ms = 3100;
+        config.save().unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        let config = Config::load(Some(Path::new("/dev/null"))).unwrap();
+        assert!(config.read_only);
     }
 
     #[cfg(unix)]
@@ -1225,6 +1270,20 @@ mod tests {
             config.save().unwrap();
             assert_eq!(fs::read_to_string(&*cleanup).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn box_toggles_remove_repeated_entries_in_one_step() {
+        let mut config = Config::default();
+        let panels = "cpu cpu gpu0 gpu00 gpu_proc gpu_proc";
+        assert!(valid_config_value("shown_boxes", panels).is_ok());
+        config.set_value("shown_boxes", panels);
+        assert_eq!(config.value("shown_boxes"), Some("cpu gpu0 gpu_proc"));
+        for panel in ["cpu", "gpu0", "gpu_proc"] {
+            config.toggle_box(panel);
+        }
+        assert_eq!(config.value("shown_boxes"), Some(""));
+        assert_eq!(config.shown, [false; 4]);
     }
 
     #[test]

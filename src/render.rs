@@ -185,11 +185,11 @@ pub struct AppState {
     collection_requested: bool,
     theme_refresh_requested: bool,
     overlay: Overlay,
+    operation_target: Option<ProcessTarget>,
     filter_editing: bool,
     filter_buffer: String,
     detailed_pid: Option<u32>,
     detailed_process: Option<ProcessSample>,
-    last_selected_process: Option<usize>,
     followed_pid: Option<u32>,
     visible_pids: Vec<u32>,
     collapsed_processes: HashSet<u32>,
@@ -369,6 +369,14 @@ enum Operation {
     Renice,
 }
 
+struct ProcessTarget {
+    pid: u32,
+    start_time: Option<u128>,
+    name: String,
+}
+
+const PROCESS_NOT_FOUND: i32 = if cfg!(windows) { 1168 } else { 3 };
+
 impl AppState {
     pub fn new(config: Config) -> Self {
         Self {
@@ -427,10 +435,10 @@ impl AppState {
             collection_requested: false,
             theme_refresh_requested: false,
             overlay: Overlay::None,
+            operation_target: None,
             filter_editing: false,
             detailed_pid: None,
             detailed_process: None,
-            last_selected_process: None,
             followed_pid: None,
             visible_pids: Vec::new(),
             collapsed_processes: HashSet::new(),
@@ -460,15 +468,6 @@ impl AppState {
         let selected_option = self.current_option();
         let history_limit = self.history_limit;
         let push = |history: &mut VecDeque<f64>, value| push_history(history, value, history_limit);
-        if self.config.process_tree && !self.process_tree_active {
-            let threshold = self
-                .config
-                .value("proc_tree_auto_collapse")
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(0);
-            auto_collapse_oversized(&sample.processes, threshold, &mut self.collapsed_processes);
-        }
-        self.process_tree_active = self.config.process_tree;
         push(&mut self.cpu_history, sample.cpu.total);
         if let Some(watts) = sample.cpu.watts {
             self.cpu_watts_max = self.cpu_watts_max.max(watts);
@@ -615,43 +614,54 @@ impl AppState {
                 push(&mut history.power, ratio(gpu.power_mw, gpu.power_limit_mw));
             }
         }
-        let previous_processes = if self.config.pause_processes
-            && !self.gpu_process_panel.paused
-            && self.gpu_processes_available()
-        {
-            &self.gpu_process_panel.processes
-        } else {
-            &self.sample.processes
+        let pending_operation = match self.overlay {
+            Overlay::Signal { pid, .. } | Overlay::SignalChoose { pid, .. } => {
+                Some((pid, Operation::Signal))
+            }
+            Overlay::Renice { pid, .. } => Some((pid, Operation::Renice)),
+            _ => None,
         };
-        let previous_start_times: HashMap<u32, u128> = previous_processes
-            .iter()
-            .chain(self.detailed_process.iter())
-            .filter_map(|process| process.start_time.map(|start| (process.pid, start)))
-            .collect();
-        let reused_pids: HashSet<u32> = sample
+        if let Some((pid, operation)) = pending_operation
+            && !sample.processes.iter().any(|process| {
+                process.pid == pid
+                    && !matches!(process.state, 'X' | 'x')
+                    && self.operation_target.as_ref().is_some_and(|target| {
+                        target.pid == pid && target.start_time == process.start_time
+                    })
+            })
+        {
+            self.overlay = Overlay::OperationError {
+                operation,
+                errno: PROCESS_NOT_FOUND,
+            };
+        }
+        let identities: HashMap<_, _> = sample
             .processes
             .iter()
+            .map(|process| (process.pid, process.start_time))
+            .collect();
+        let reused_pids: HashSet<u32> = self
+            .sample
+            .processes
+            .iter()
+            .chain(self.detailed_process.iter())
             .filter(|process| {
-                process.start_time.is_some_and(|start| {
-                    previous_start_times
-                        .get(&process.pid)
-                        .is_some_and(|previous| *previous != start)
-                })
+                identities
+                    .get(&process.pid)
+                    .is_some_and(|start| *start != process.start_time)
             })
             .map(|process| process.pid)
             .collect();
+        let gone = |pid: &u32| !identities.contains_key(pid) || reused_pids.contains(pid);
         if self.process_selected
             && self
                 .visible_pids
                 .get(self.selected_process)
-                .is_some_and(|pid| reused_pids.contains(pid))
+                .is_some_and(gone)
         {
             self.process_selected = false;
         }
-        if self
-            .followed_pid
-            .is_some_and(|pid| reused_pids.contains(&pid))
-        {
+        if self.followed_pid.as_ref().is_some_and(gone) {
             self.followed_pid = None;
         }
         if self
@@ -660,11 +670,11 @@ impl AppState {
         {
             self.detailed_pid = None;
             self.detailed_process = None;
-            self.last_selected_process = None;
         }
         if crate::process_gpu::available(&sample.gpus) {
             self.gpu_process_panel.update(
                 &sample.processes,
+                &identities,
                 &self.config,
                 sample.cpu.cores.len().max(1),
             );
@@ -680,18 +690,13 @@ impl AppState {
             }
         }
         if self.config.pause_processes {
-            let current_pids: HashSet<u32> =
-                sample.processes.iter().map(|process| process.pid).collect();
             let keep_usage = self
                 .config
                 .bool_value("keep_dead_proc_usage")
                 .unwrap_or(false);
             sample.processes = std::mem::take(&mut self.sample.processes);
             for process in &mut sample.processes {
-                if process.state == 'X'
-                    || !current_pids.contains(&process.pid)
-                    || reused_pids.contains(&process.pid)
-                {
+                if process.state == 'X' || gone(&process.pid) {
                     process.state = 'X';
                     if !keep_usage {
                         process.cpu = 0.0;
@@ -702,23 +707,21 @@ impl AppState {
             }
             sample.process_count = self.sample.process_count;
         }
-        let current_pids: HashSet<u32> =
-            sample.processes.iter().map(|process| process.pid).collect();
-        self.collapsed_processes
-            .retain(|pid| current_pids.contains(pid) && !reused_pids.contains(pid));
-        self.process_cpu_histories
-            .retain(|pid, _| current_pids.contains(pid) && !reused_pids.contains(pid));
-        for process in &sample.processes {
-            let graph_value = if (0.1..5.0).contains(&process.cpu) {
-                5.0
-            } else {
-                process.cpu.round()
-            };
-            push_history(
-                self.process_cpu_histories.entry(process.pid).or_default(),
-                graph_value,
-                MIN_HISTORY,
-            );
+        self.collapsed_processes.retain(|pid| !gone(pid));
+        self.process_cpu_histories.retain(|pid, _| !gone(pid));
+        if !self.config.pause_processes {
+            for process in &sample.processes {
+                let graph_value = if (0.1..5.0).contains(&process.cpu) {
+                    5.0
+                } else {
+                    process.cpu.round()
+                };
+                push_history(
+                    self.process_cpu_histories.entry(process.pid).or_default(),
+                    graph_value,
+                    MIN_HISTORY,
+                );
+            }
         }
         if self.detailed_history_pid != self.detailed_pid {
             self.detailed_history_pid = self.detailed_pid;
@@ -743,7 +746,8 @@ impl AppState {
             }
             None => self.detailed_process = None,
         }
-        if let Some(pid) = self.detailed_pid
+        if !self.config.pause_processes
+            && let Some(pid) = self.detailed_pid
             && let Some(process) = self
                 .detailed_process
                 .as_ref()
@@ -776,21 +780,6 @@ impl AppState {
                 .unwrap_or(0);
             self.options_page = index / self.options_per_page();
             self.options_selected = index % self.options_per_page();
-        }
-        let pending_operation = match self.overlay {
-            Overlay::Signal { pid, .. } | Overlay::SignalChoose { pid, .. } => {
-                Some((pid, Operation::Signal))
-            }
-            Overlay::Renice { pid, .. } => Some((pid, Operation::Renice)),
-            _ => None,
-        };
-        if let Some((pid, operation)) = pending_operation
-            && (reused_pids.contains(&pid) || !self.process_is_alive(pid))
-        {
-            self.overlay = Overlay::OperationError {
-                operation,
-                errno: if cfg!(windows) { 1168 } else { 3 },
-            };
         }
     }
 
@@ -860,6 +849,13 @@ impl AppState {
     }
 
     pub fn replace_config(&mut self, config: Config) {
+        if !config.shown[3] {
+            self.filter_editing = false;
+        }
+        if !config.gpu_processes_shown() {
+            self.gpu_process_panel.editing_filter = false;
+            self.gpu_process_focus = false;
+        }
         self.config = config;
         self.collection_requested = true;
         self.theme_refresh_requested = true;
@@ -874,9 +870,18 @@ impl AppState {
         self.config.gpu_processes_shown() && self.gpu_processes_available()
     }
 
+    fn tree_selection_active(&self) -> bool {
+        if self.gpu_process_focus && self.gpu_processes_visible() {
+            self.gpu_process_panel.has_selection
+                && self.config.bool_value("gpu_proc_tree") == Some(true)
+        } else {
+            self.config.shown[3] && self.config.process_tree && self.process_selected
+        }
+    }
+
     pub fn detailed_pids(&self) -> [Option<u32>; 2] {
         [
-            self.detailed_pid,
+            self.detailed_pid.filter(|_| self.config.shown[3]),
             self.gpu_processes_visible()
                 .then(|| {
                     self.gpu_process_panel
@@ -914,6 +919,15 @@ impl AppState {
         #[cfg(windows)]
         if key == Key::Resize {
             self.needs_redraw = true;
+            return false;
+        }
+        if self.last_size.is_none()
+            && matches!(
+                self.overlay,
+                Overlay::Signal { .. } | Overlay::SignalChoose { .. } | Overlay::Renice { .. }
+            )
+            && !matches!(key, Key::Escape | Key::Char('q' | 'n' | 'N'))
+        {
             return false;
         }
         if self.overlay == Overlay::None && self.gpu_process_edit_key(key) {
@@ -973,7 +987,7 @@ impl AppState {
         if let Overlay::Signal { pid, signal } = self.overlay {
             match key {
                 Key::Enter | Key::Char('y') | Key::Char('Y') => {
-                    self.overlay = operation_result(Operation::Signal, send_signal(pid, signal));
+                    self.overlay = self.confirm_operation(pid, Operation::Signal, signal);
                 }
                 Key::Escape | Key::Char('n') | Key::Char('N') | Key::Char('q') => {
                     self.overlay = Overlay::None;
@@ -991,8 +1005,7 @@ impl AppState {
                         .map(|(confirm, _)| *confirm)
                     {
                         if confirm {
-                            self.overlay =
-                                operation_result(Operation::Signal, send_signal(pid, signal));
+                            self.overlay = self.confirm_operation(pid, Operation::Signal, signal);
                         } else {
                             self.overlay = Overlay::None;
                         }
@@ -1037,8 +1050,7 @@ impl AppState {
                     self.overlay = Overlay::SignalChoose { pid, selected };
                 }
                 Key::Enter | Key::Char(' ') if selected > 0 => {
-                    self.overlay =
-                        operation_result(Operation::Signal, send_signal(pid, selected as i32));
+                    self.overlay = self.confirm_operation(pid, Operation::Signal, selected.into());
                 }
                 Key::Mouse {
                     button: 0,
@@ -1053,11 +1065,10 @@ impl AppState {
                         .map(|(signal, _)| *signal)
                     {
                         if signal == selected {
-                            self.overlay = operation_result(
-                                Operation::Signal,
-                                send_signal(pid, signal as i32),
-                            );
+                            self.overlay =
+                                self.confirm_operation(pid, Operation::Signal, signal.into());
                         } else {
+                            self.signal_buffer.clear();
                             self.overlay = Overlay::SignalChoose {
                                 pid,
                                 selected: signal,
@@ -1129,7 +1140,7 @@ impl AppState {
                     } else {
                         return false;
                     };
-                    self.overlay = operation_result(Operation::Renice, set_nice(pid, entered));
+                    self.overlay = self.confirm_operation(pid, Operation::Renice, entered);
                 }
                 _ => return false,
             }
@@ -1286,6 +1297,9 @@ impl AppState {
                 if let Key::Char(ch) = key {
                     let name = ["cpu", "mem", "net", "proc"][ch as usize - '1' as usize];
                     self.config.toggle_box(name);
+                    if name == "proc" && self.detailed_pid.is_some() {
+                        self.collection_requested = true;
+                    }
                     self.config.preset = None;
                 }
             }
@@ -1304,28 +1318,28 @@ impl AppState {
             }
             Key::Char('p') => self.activate_cpu_control(CpuControlAction::Preset),
             Key::Char('P') => self.cycle_preset(false),
-            Key::Char('+') | Key::Char('=')
-                if self.config.process_tree && self.process_selected =>
-            {
+            Key::Char('+') | Key::Char('=') if self.tree_selection_active() => {
                 self.set_selected_process_collapsed(false)
             }
-            Key::Char('-') if self.config.process_tree && self.process_selected => {
+            Key::Char('-') if self.tree_selection_active() => {
                 self.set_selected_process_collapsed(true)
             }
-            Key::Char(' ') if self.config.process_tree && self.process_selected => {
+            Key::Char(' ') if self.tree_selection_active() => {
                 self.toggle_selected_process_collapsed()
             }
-            Key::Char('C') if self.config.process_tree && self.process_selected => {
+            Key::Char('C') if self.tree_selection_active() => {
                 self.toggle_selected_process_children()
             }
-            Key::Char('E') if self.config.process_tree => self.toggle_all_process_collapse(),
+            Key::Char('E') if self.config.shown[3] && self.config.process_tree => {
+                self.toggle_all_process_collapse()
+            }
             Key::Char('+') | Key::Char('=') => {
                 self.activate_cpu_control(CpuControlAction::IncreaseUpdate)
             }
             Key::Char('-') => self.activate_cpu_control(CpuControlAction::DecreaseUpdate),
             Key::Left => self.activate_process_control(ProcessControlAction::SortPrevious),
             Key::Right => self.activate_process_control(ProcessControlAction::SortNext),
-            Key::Enter => self.toggle_process_details(),
+            Key::Enter if self.config.shown[3] => self.toggle_process_details(),
             Key::Up => self.select_up(1),
             Key::Char('k') if self.config.vim_keys => self.select_up(1),
             Key::Down => self.select_down(1),
@@ -1365,7 +1379,7 @@ impl AppState {
             Key::Char('v' | 'V') => {
                 self.activate_process_control(ProcessControlAction::GpuProcesses)
             }
-            Key::Char('/') | Key::Char('f') => {
+            Key::Char('/') | Key::Char('f') if self.config.shown[3] => {
                 self.activate_process_control(ProcessControlAction::Filter)
             }
             Key::Delete => self.config.set_value("proc_filter", ""),
@@ -1547,7 +1561,7 @@ impl AppState {
         let Some(option) = self.current_option() else {
             return;
         };
-        if matches!(option, "shown_boxes" | "gpu_proc_sorting") {
+        if matches!(option, "shown_boxes" | "gpu_proc_sorting" | "proc_per_core") {
             self.collection_requested = true;
         }
         if self.config.bool_value(option).is_some() {
@@ -1663,14 +1677,7 @@ impl AppState {
     fn process_page_rows(&self) -> usize {
         self.process_scrollbar
             .map(|scrollbar| scrollbar.visible)
-            .or_else(|| {
-                self.process_area.map(|area| {
-                    area.h.saturating_sub(
-                        4 + usize::from(area.h >= 14 && self.detailed_pid.is_some()) * 8,
-                    )
-                })
-            })
-            .unwrap_or(10)
+            .unwrap_or(self.process_hitboxes.len())
             .max(1)
     }
 
@@ -1822,8 +1829,14 @@ impl AppState {
                 self.config.set_value("proc_filter", "");
                 self.filter_buffer.clear();
             }
-            ProcessControlAction::Pause => self.config.pause_processes.toggle(),
-            ProcessControlAction::PerCore => self.config.flip_value("proc_per_core"),
+            ProcessControlAction::Pause => {
+                self.config.pause_processes.toggle();
+                self.collection_requested |= !self.config.pause_processes;
+            }
+            ProcessControlAction::PerCore => {
+                self.config.flip_value("proc_per_core");
+                self.collection_requested = true;
+            }
             ProcessControlAction::Reverse => self.config.flip_value("proc_reversed"),
             ProcessControlAction::Tree => self.config.flip_value("proc_tree"),
             ProcessControlAction::SortPrevious => self.rotate_sort(false),
@@ -1839,8 +1852,10 @@ impl AppState {
 
     fn cycle_preset(&mut self, forward: bool) {
         let gpu_processes = self.config.gpu_processes_shown();
+        let detailed = self.detailed_pids();
         self.config.cycle_preset(forward);
-        self.collection_requested |= gpu_processes != self.config.gpu_processes_shown();
+        self.collection_requested |=
+            gpu_processes != self.config.gpu_processes_shown() || detailed != self.detailed_pids();
     }
 
     fn activate_cpu_control(&mut self, action: CpuControlAction) {
@@ -1873,18 +1888,55 @@ impl AppState {
         }
     }
 
+    fn open_process_dialog(&mut self, dialog: impl FnOnce(&ProcessSample) -> Overlay) {
+        let Some(process) = self.selected_live_process() else {
+            return;
+        };
+        let target = ProcessTarget {
+            pid: process.pid,
+            start_time: process.start_time,
+            name: process.name.clone(),
+        };
+        self.overlay = dialog(process);
+        self.operation_target = Some(target);
+    }
+
     fn open_signal(&mut self, signal: i32) {
-        if let Some(pid) = self.selected_live_pid() {
-            self.overlay = Overlay::Signal { pid, signal };
+        self.open_process_dialog(|process| Overlay::Signal {
+            pid: process.pid,
+            signal,
+        });
+    }
+
+    fn confirm_operation(&self, pid: u32, operation: Operation, value: i32) -> Overlay {
+        let start = self
+            .operation_target
+            .as_ref()
+            .filter(|target| target.pid == pid)
+            .and_then(|target| target.start_time);
+        // Background collection can be disabled or many hours apart.
+        if start.is_none() || crate::collect::process_start_time(pid) != start {
+            return Overlay::OperationError {
+                operation,
+                errno: PROCESS_NOT_FOUND,
+            };
+        }
+        let result = match operation {
+            Operation::Signal => send_signal(pid, value),
+            Operation::Renice => set_nice(pid, value),
+        };
+        match result {
+            Ok(()) => Overlay::None,
+            Err(errno) => Overlay::OperationError { operation, errno },
         }
     }
 
-    fn process_is_alive(&self, pid: u32) -> bool {
-        self.sample
-            .processes
-            .iter()
-            .chain(self.gpu_process_panel.processes.iter())
-            .any(|process| process.pid == pid && !matches!(process.state, 'X' | 'x'))
+    fn operation_name(&self, pid: u32, width: usize) -> String {
+        self.operation_target
+            .as_ref()
+            .filter(|target| target.pid == pid)
+            .map(|target| units::truncate(&target.name, width))
+            .unwrap_or_default()
     }
 
     fn selected_live_pid(&self) -> Option<u32> {
@@ -1895,8 +1947,10 @@ impl AppState {
         let pid = self.selected_pid()?;
         let processes = if self.gpu_process_focus && self.gpu_processes_visible() {
             &self.gpu_process_panel.processes
-        } else {
+        } else if self.config.shown[3] {
             &self.sample.processes
+        } else {
+            return None;
         };
         processes
             .iter()
@@ -1988,19 +2042,19 @@ impl AppState {
     }
 
     fn open_signal_chooser(&mut self) {
-        if let Some(pid) = self.selected_live_pid() {
-            self.signal_buffer.clear();
-            self.overlay = Overlay::SignalChoose { pid, selected: 0 };
-        }
+        self.signal_buffer.clear();
+        self.open_process_dialog(|process| Overlay::SignalChoose {
+            pid: process.pid,
+            selected: 0,
+        });
     }
 
     fn open_renice(&mut self) {
-        if let Some(process) = self.selected_live_process() {
-            let pid = process.pid;
-            let value = process.nice.clamp(-20, 19);
-            self.renice_buffer.clear();
-            self.overlay = Overlay::Renice { pid, value };
-        }
+        self.renice_buffer.clear();
+        self.open_process_dialog(|process| Overlay::Renice {
+            pid: process.pid,
+            value: process.nice.clamp(-20, 19),
+        });
     }
 
     fn toggle_follow(&mut self) {
@@ -2023,7 +2077,6 @@ impl AppState {
                     self.followed_pid = None;
                 }
             } else {
-                self.last_selected_process = Some(self.selected_process);
                 self.detailed_pid = Some(pid);
                 self.process_selected = false;
                 if self
@@ -2034,16 +2087,15 @@ impl AppState {
                     self.followed_pid = Some(pid);
                 }
             }
-        } else if self.detailed_pid.is_some() {
-            let followed_detail = self.followed_pid == self.detailed_pid;
-            if !followed_detail && let Some(selected) = self.last_selected_process.take() {
+        } else if let Some(pid) = self.detailed_pid.take() {
+            if self.followed_pid == Some(pid) {
+                self.followed_pid = None;
+            } else if let Some(selected) = self.visible_pids.iter().position(|&id| id == pid) {
                 self.selected_process = selected;
                 self.process_selected = true;
+            } else {
+                self.process_selected = false;
             }
-            if followed_detail {
-                self.followed_pid = None;
-            }
-            self.detailed_pid = None;
         }
         if self.detailed_pid != previous {
             self.collection_requested = true;
@@ -2787,11 +2839,7 @@ fn draw_cpu(canvas: &mut Canvas, area: Rect, app: &mut AppState) {
     });
     let update = format!("- {}ms +", app.config.update_ms);
     let update_x = area.x + area.w.saturating_sub(update.len() + 4);
-    let update_enabled = !(app.config.process_tree
-        && (app.process_selected
-            || app
-                .followed_pid
-                .is_some_and(|pid| app.detailed_pid == Some(pid))));
+    let update_enabled = !app.tree_selection_active();
     if cpu_bottom {
         canvas.control_footer_state(
             update_x,
@@ -5826,6 +5874,7 @@ fn tree_filter_with_descendants<'a>(
 struct ProcessDetailContext<'a> {
     config: &'a Config,
     sample: &'a Sample,
+    processes: &'a [ProcessSample],
     cpu_history: &'a VecDeque<f64>,
     memory_history: &'a VecDeque<f64>,
     has_selection: bool,
@@ -5844,6 +5893,7 @@ fn draw_process_details(
     let ProcessDetailContext {
         config,
         sample,
+        processes,
         cpu_history,
         memory_history,
         has_selection,
@@ -5996,7 +6046,12 @@ fn draw_process_details(
     if area.w > 77 {
         controls.push(("Follow", vec![0], ProcessControlAction::Follow));
     }
+    let hide_x = area.x + area.w.saturating_sub(10);
     for (label, hotkeys, action) in controls {
+        let length = units::display_width(label) + 2;
+        if control_x + length > hide_x {
+            continue;
+        }
         let active = action == ProcessControlAction::Follow && followed == Some(process.pid);
         canvas.control_title_state(
             control_x,
@@ -6015,12 +6070,8 @@ fn draw_process_details(
                 action,
             });
         }
-        control_x += units::display_width(label) + 2;
-        if control_x >= area.x + area.w - 2 {
-            break;
-        }
+        control_x += length;
     }
-    let hide_x = area.x + area.w.saturating_sub(10);
     canvas.control_title_state(
         hide_x,
         area.y,
@@ -6039,8 +6090,7 @@ fn draw_process_details(
         });
     }
 
-    let parent = sample
-        .processes
+    let parent = processes
         .iter()
         .find(|parent| parent.pid == process.parent)
         .map(|parent| parent.name.clone())
@@ -6150,18 +6200,25 @@ fn draw_process_details(
     }
     let command = sanitize_control(&process.command);
     let command_width = details_width.saturating_sub(5).max(1);
-    let command_lines = units::display_width(&command)
-        .div_ceil(command_width)
-        .clamp(1, 3);
-    for row in 0..command_lines {
-        let start = row * command_width;
-        let text = units::column_slice(&command, start, command_width);
+    let mut remaining = command.as_str();
+    for row in 0..3 {
+        let text = clip_text(remaining, command_width);
+        remaining = &remaining[text.len()..];
         canvas.text(
             details_x + 3,
-            area.y + 5 + if command_lines == 1 { 1 } else { row },
+            area.y
+                + 5
+                + if row == 0 && remaining.is_empty() {
+                    1
+                } else {
+                    row
+                },
             &center_text(&text, command_width),
             theme::MAIN,
         );
+        if remaining.is_empty() {
+            break;
+        }
     }
 }
 
@@ -6348,20 +6405,15 @@ fn draw_processes(canvas: &mut Canvas, area: Rect, app: &mut AppState) {
         .filter(|process| !(filter_kernel && process.kernel_thread))
         .cloned()
         .collect();
-    if !app.visible_pids.is_empty() {
-        let previous_order = app
-            .visible_pids
-            .iter()
-            .enumerate()
-            .map(|(index, pid)| (*pid, index))
-            .collect::<HashMap<_, _>>();
-        display_processes.sort_by_key(|process| {
-            previous_order
-                .get(&process.pid)
-                .copied()
-                .unwrap_or(usize::MAX)
-        });
+    if app.config.process_tree && !app.process_tree_active {
+        let threshold = app
+            .config
+            .value("proc_tree_auto_collapse")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        auto_collapse_oversized(&display_processes, threshold, &mut app.collapsed_processes);
     }
+    app.process_tree_active = app.config.process_tree;
     if app.config.process_tree {
         aggregate_tree_resources(
             &mut display_processes,
@@ -6378,11 +6430,16 @@ fn draw_processes(canvas: &mut Canvas, area: Rect, app: &mut AppState) {
             .filter(|process| matches_process_filter(process, filter))
             .collect()
     };
-    processes.sort_by(|a, b| compare_process(a, b, app.config.process_sort));
-    if app.config.process_reversed {
-        processes.reverse();
-    } else if !app.config.process_tree && app.config.process_sort == ProcessSort::CpuLazy {
-        promote_busy_processes(&mut processes);
+    restore_process_order(&mut processes, &app.visible_pids);
+    if !app.config.process_tree {
+        sort_process_group(
+            &mut processes,
+            app.config.process_sort,
+            app.config.process_reversed,
+        );
+        if !app.config.process_reversed && app.config.process_sort == ProcessSort::CpuLazy {
+            promote_busy_processes(&mut processes);
+        }
     }
     let parent_pids: HashSet<u32> = if app.config.process_tree {
         let pids = processes
@@ -6407,7 +6464,7 @@ fn draw_processes(canvas: &mut Canvas, area: Rect, app: &mut AppState) {
     } else {
         processes.into_iter().map(|process| (process, 0)).collect()
     };
-    if let Some(followed_pid) = app.followed_pid {
+    if let Some(followed_pid) = app.followed_pid.filter(|_| !app.config.pause_processes) {
         if let Some(index) = listed
             .iter()
             .position(|(process, _)| process.pid == followed_pid)
@@ -6416,8 +6473,10 @@ fn draw_processes(canvas: &mut Canvas, area: Rect, app: &mut AppState) {
             app.process_selected = true;
         } else {
             app.followed_pid = None;
+            app.process_selected = false;
         }
     } else if let Some(mut selected_pid) = selected_pid_before_reorder {
+        app.process_selected = false;
         let mut seen = HashSet::new();
         while seen.insert(selected_pid) {
             if let Some(index) = listed
@@ -6425,6 +6484,10 @@ fn draw_processes(canvas: &mut Canvas, area: Rect, app: &mut AppState) {
                 .position(|(process, _)| process.pid == selected_pid)
             {
                 app.selected_process = index;
+                app.process_selected = true;
+                break;
+            }
+            if !app.config.process_tree {
                 break;
             }
             let Some(parent) = app
@@ -6440,6 +6503,8 @@ fn draw_processes(canvas: &mut Canvas, area: Rect, app: &mut AppState) {
         }
     }
     app.visible_pids = listed.iter().map(|(process, _)| process.pid).collect();
+    app.process_selected &= !listed.is_empty();
+    app.selected_process = app.selected_process.min(listed.len().saturating_sub(1));
 
     let mut header_y = controls_y + 1;
     if area.h >= 14
@@ -6465,6 +6530,7 @@ fn draw_processes(canvas: &mut Canvas, area: Rect, app: &mut AppState) {
                 ProcessDetailContext {
                     config: &app.config,
                     sample: &app.sample,
+                    processes: &app.sample.processes,
                     cpu_history: &app.detailed_cpu_history,
                     memory_history: &app.detailed_memory_history,
                     has_selection: app.process_selected,
@@ -6506,8 +6572,11 @@ fn draw_processes(canvas: &mut Canvas, area: Rect, app: &mut AppState) {
         );
         return;
     }
-    let rows = area.bottom().saturating_sub(header_y + 2);
-    app.selected_process = app.selected_process.min(listed.len() - 1);
+    let show_status = app.config.pause_processes || app.followed_pid.is_some();
+    let rows = area
+        .bottom()
+        .saturating_sub(header_y + 2 + usize::from(show_status));
+    app.process_offset = app.process_offset.min(listed.len().saturating_sub(rows));
     if app.process_selected {
         if app.selected_process < app.process_offset {
             app.process_offset = app.selected_process;
@@ -6515,8 +6584,6 @@ fn draw_processes(canvas: &mut Canvas, area: Rect, app: &mut AppState) {
         if app.selected_process >= app.process_offset + rows {
             app.process_offset = app.selected_process + 1 - rows;
         }
-    } else {
-        app.process_offset = app.process_offset.min(listed.len().saturating_sub(rows));
     }
     let user_w = if area.w < 75 {
         5
@@ -6880,7 +6947,7 @@ fn draw_processes(canvas: &mut Canvas, area: Rect, app: &mut AppState) {
             visible: rows,
         });
     }
-    if app.config.pause_processes || app.followed_pid.is_some() {
+    if show_status {
         let (message, style) = match (app.config.pause_processes, app.followed_pid.is_some()) {
             (true, true) => (
                 "Paused list and Following process",
@@ -7080,15 +7147,20 @@ fn process_threads(threads: u32) -> String {
 }
 
 fn process_cpu_percent(cpu: f64) -> String {
-    let mut text = format!("{cpu:.2}");
-    if cpu < 10.0 || (100.0..1_000.0).contains(&cpu) {
-        text.truncate(3);
-    } else if cpu >= 10_000.0 {
-        text = format!("{:.2}", cpu / 1_000.0);
-        text.truncate(3);
-        if text.ends_with('.') {
-            text.pop();
-        }
+    if (100.0..10_000.0).contains(&cpu) {
+        return format!("{cpu:.0}");
+    }
+    if (10.0..100.0).contains(&cpu) {
+        return format!("{cpu:.2}");
+    }
+    let thousands = cpu >= 10_000.0;
+    let value = if thousands { cpu / 1_000.0 } else { cpu };
+    let mut text = format!("{value:.2}");
+    text.truncate(3);
+    if text.ends_with('.') {
+        text.pop();
+    }
+    if thousands {
         text.push('k');
     }
     text
@@ -8624,13 +8696,7 @@ fn draw_signal(canvas: &mut Canvas, app: &mut AppState, pid: u32, signal: i32) {
     canvas.shadow(area);
     let name = signal_name(signal);
     canvas.panel(area, name, theme::RED, None);
-    let process_name = app
-        .sample
-        .processes
-        .iter()
-        .find(|process| process.pid == pid)
-        .map(|process| units::truncate(&process.name, 16))
-        .unwrap_or_default();
+    let process_name = app.operation_name(pid, 16);
     let signal_text = signal.to_string();
     let signal_line = format!("Send signal: {signal_text} ({name})");
     let signal_x = area.x
@@ -8690,13 +8756,7 @@ fn draw_signal_chooser(canvas: &mut Canvas, app: &mut AppState, pid: u32, select
     );
     canvas.shadow(area);
     canvas.panel(area, "signals", theme::HI, None);
-    let process_name = app
-        .sample
-        .processes
-        .iter()
-        .find(|process| process.pid == pid)
-        .map(|process| units::truncate(&process.name, 30))
-        .unwrap_or_default();
+    let process_name = app.operation_name(pid, 30);
     canvas.text_bold(
         area.x + 1,
         area.y + 2,
@@ -8791,13 +8851,7 @@ fn draw_renice(canvas: &mut Canvas, app: &AppState, pid: u32, value: i32) {
     );
     canvas.shadow(area);
     canvas.panel(area, "renice", theme::HI, None);
-    let process_name = app
-        .sample
-        .processes
-        .iter()
-        .find(|process| process.pid == pid)
-        .map(|process| units::truncate(&process.name, 15))
-        .unwrap_or_default();
+    let process_name = app.operation_name(pid, 15);
     canvas.text_bold(
         area.x + 1,
         area.y + 2,
@@ -8847,13 +8901,6 @@ fn draw_renice(canvas: &mut Canvas, app: &AppState, pid: u32, value: i32) {
     }
 }
 
-fn operation_result(operation: Operation, result: Result<(), i32>) -> Overlay {
-    match result {
-        Ok(()) => Overlay::None,
-        Err(errno) => Overlay::OperationError { operation, errno },
-    }
-}
-
 fn draw_operation_error(canvas: &mut Canvas, operation: Operation, errno: i32) {
     let width = 50.min(canvas.width.saturating_sub(4));
     let height = 9.min(canvas.height.saturating_sub(2));
@@ -8874,7 +8921,7 @@ fn draw_operation_error(canvas: &mut Canvas, operation: Operation, errno: i32) {
                 "renice process"
             }
         ),
-        3 => "Process not found!".to_string(),
+        PROCESS_NOT_FOUND => "Process gone or identity unavailable.".to_string(),
         _ => format!("Unknown error! (errno: {errno})"),
     };
     #[cfg(windows)]
@@ -8891,7 +8938,7 @@ fn draw_operation_error(canvas: &mut Canvas, operation: Operation, errno: i32) {
             "No window to close; use KILL for this process.".to_string()
         }
         87 => "Invalid process operation!".to_string(),
-        1168 => "Process not found!".to_string(),
+        PROCESS_NOT_FOUND => "Process gone or identity unavailable.".to_string(),
         _ => format!("Windows error {errno}"),
     };
     canvas.shadow(area);
@@ -9367,18 +9414,24 @@ fn process_tree_prefix(
     )
 }
 
-fn sort_process_group(group: &mut Vec<&ProcessSample>, sort: ProcessSort, reversed: bool) {
-    if !matches!(sort, ProcessSort::GpuMemory | ProcessSort::GpuUsage) {
-        group.sort_by(|a, b| compare_process(a, b, sort));
-        if reversed {
-            group.reverse();
-        }
+fn restore_process_order(processes: &mut [&ProcessSample], previous: &[u32]) {
+    if previous.is_empty() || processes.len() < 2 {
         return;
     }
+    let order: HashMap<_, _> = previous
+        .iter()
+        .enumerate()
+        .map(|(index, &pid)| (pid, index))
+        .collect();
+    processes.sort_by_cached_key(|process| order.get(&process.pid).copied().unwrap_or(usize::MAX));
+}
+
+fn sort_process_group(group: &mut [&ProcessSample], sort: ProcessSort, reversed: bool) {
     group.sort_by(|a, b| {
         let available = |process: &ProcessSample| match sort {
             ProcessSort::GpuUsage => process.gpu.utilization.is_some(),
-            _ => process.gpu.bytes.is_some(),
+            ProcessSort::GpuMemory => process.gpu.bytes.is_some(),
+            _ => true,
         };
         match (available(a), available(b)) {
             (false, true) => return Ordering::Greater,
@@ -10744,6 +10797,17 @@ mod tests {
     }
 
     #[test]
+    fn changing_process_cpu_units_refreshes_the_sample() {
+        let mut app = app();
+        app.take_collection_request();
+        app.handle_key(Key::Char('c'));
+        assert!(app.take_collection_request());
+        select_option(&mut app, "proc_per_core");
+        app.change_option(1);
+        assert!(app.take_collection_request());
+    }
+
+    #[test]
     fn shortcuts_keep_options_in_sync_and_can_be_toggled_back() {
         let mut app = app();
         for (key, option, expected) in [
@@ -10967,6 +11031,18 @@ mod tests {
             assert!(row.contains(&format!("←b {interface} n→")), "{row}");
             assert_eq!(units::display_width(&row), 80);
         }
+    }
+
+    #[test]
+    fn disk_speed_overrides_work_for_drive_letters_and_colons_in_paths() {
+        let mut app = app();
+        app.editing_option = Some("io_graph_speeds");
+        app.options_buffer = r"C:\:250 /mnt/data:archive:10".into();
+        app.commit_option_edit();
+        assert!(app.editing_option.is_none());
+        let speeds = disk_io_speeds(app.config.value("io_graph_speeds").unwrap());
+        assert_eq!(speeds[r"C:\"], 250 * 1024 * 1024);
+        assert_eq!(speeds["/mnt/data:archive"], 10 * 1024 * 1024);
     }
 
     #[test]
@@ -12588,6 +12664,87 @@ mod tests {
     }
 
     #[test]
+    fn narrow_process_detail_hide_never_opens_another_action() {
+        let mut renderer = Renderer::new();
+        for cols in 44..=90 {
+            let mut app = app();
+            app.config.set_value("shown_boxes", "proc");
+            app.sample.processes.push(ProcessSample {
+                pid: 42,
+                state: 'R',
+                ..Default::default()
+            });
+            app.detailed_pid = Some(42);
+            renderer.render(Size { cols, rows: 20 }, &mut app);
+            let hide = app
+                .process_control_hitboxes
+                .iter()
+                .find(|h| h.y == 0 && h.action == ProcessControlAction::Info)
+                .unwrap();
+            app.handle_mouse(0, hide.start, hide.y, true);
+            assert_eq!(app.overlay, Overlay::None, "width {cols}");
+            assert!(app.detailed_pid.is_none(), "width {cols}");
+        }
+    }
+
+    #[test]
+    fn process_detail_wraps_wide_characters_onto_the_next_row() {
+        let mut app = app();
+        app.sample.processes.push(ProcessSample {
+            pid: 42,
+            command: format!("{}界end", "x".repeat(59)),
+            ..Default::default()
+        });
+        app.detailed_pid = Some(42);
+        let mut canvas = Canvas::new(98, 16);
+        draw_processes(&mut canvas, Rect::new(0, 0, 98, 16), &mut app);
+        let text = canvas.finish();
+        assert!(text.contains("界end"));
+    }
+
+    #[test]
+    fn per_core_process_usage_stays_inside_the_panel() {
+        let mut app = app();
+        app.sample.processes.push(ProcessSample {
+            pid: 42,
+            ..Default::default()
+        });
+        for (cpu, expected) in [(1234.8, "1235"), (9.999, "10")] {
+            app.sample.processes[0].cpu = cpu;
+            let mut canvas = Canvas::new(100, 16);
+            draw_processes(&mut canvas, Rect::new(0, 0, 100, 16), &mut app);
+            let row = canvas_row(&canvas, 2);
+            let text = row.strip_suffix('│').expect("intact right border");
+            assert!(text.trim_end().ends_with(expected), "{row}");
+        }
+    }
+
+    #[test]
+    fn closing_process_details_restores_the_pid_after_reordering() {
+        let mut app = app();
+        app.config.set_value("proc_sorting", "pid");
+        app.config.set_value("proc_follow_detailed", "false");
+        for pid in [41, 42] {
+            app.sample.processes.push(ProcessSample {
+                pid,
+                ..Default::default()
+            });
+        }
+        let size = app.last_size.unwrap();
+        let mut renderer = Renderer::new();
+        renderer.render(size, &mut app);
+        app.handle_key(Key::Home);
+        app.handle_key(Key::Enter);
+        assert_eq!(app.detailed_pid, Some(42));
+        app.handle_key(Key::Char('r'));
+        renderer.render(size, &mut app);
+        assert_eq!(app.visible_pids, [41, 42]);
+        app.handle_key(Key::Enter);
+        assert_eq!(app.detailed_pid, None);
+        assert_eq!(app.selected_pid(), Some(42));
+    }
+
+    #[test]
     fn process_info_footer_click_toggles_details_like_return() {
         let mut app = app();
         app.config.set_value("shown_boxes", "proc");
@@ -12690,6 +12847,151 @@ mod tests {
     }
 
     #[test]
+    fn hiding_process_list_disables_actions_and_detail_sampling() {
+        let mut app = app();
+        app.sample.processes.push(ProcessSample {
+            pid: 42,
+            state: 'R',
+            ..Default::default()
+        });
+        let size = app.last_size.unwrap();
+        let mut renderer = Renderer::new();
+        renderer.render(size, &mut app);
+        app.handle_key(Key::Down);
+        app.handle_key(Key::Enter);
+        assert_eq!(app.detailed_pids()[0], Some(42));
+        app.take_collection_request();
+        app.handle_key(Key::Char('4'));
+        app.take_collection_request();
+        renderer.render(size, &mut app);
+        for key in ['t', 's', 'N', 'f'] {
+            app.handle_key(Key::Char(key));
+            assert_eq!(app.overlay, Overlay::None, "{key}");
+            assert!(!app.filter_editing);
+        }
+        assert_eq!(app.detailed_pids()[0], None);
+        app.handle_key(Key::Char('4'));
+        assert!(app.take_collection_request());
+    }
+
+    #[test]
+    fn filtering_out_a_process_does_not_target_the_next_row() {
+        for follow in [false, true] {
+            let mut app = app();
+            app.config.set_value("proc_sorting", "pid");
+            app.config.set_value("proc_tree", "false");
+            for (pid, name) in [(43, "selected"), (42, "other")] {
+                app.sample.processes.push(ProcessSample {
+                    pid,
+                    parent: 42,
+                    name: name.into(),
+                    state: 'R',
+                    ..Default::default()
+                });
+            }
+            let mut renderer = Renderer::new();
+            let size = app.last_size.unwrap();
+            renderer.render(size, &mut app);
+            app.handle_key(Key::Home);
+            assert_eq!(app.selected_pid(), Some(43));
+            if follow {
+                app.handle_key(Key::Char('F'));
+            }
+            app.config.set_value("proc_filter", "other");
+            renderer.render(size, &mut app);
+            assert_eq!(app.visible_pids, [42]);
+            app.handle_key(Key::Char('t'));
+            assert_eq!(app.overlay, Overlay::None);
+        }
+    }
+
+    #[test]
+    fn hiding_the_process_filter_on_reload_releases_keyboard_input() {
+        let mut app = app();
+        app.handle_key(Key::Char('f'));
+        assert!(app.filter_editing);
+        let mut config = app.config.clone();
+        config.set_value("shown_boxes", "cpu");
+        app.replace_config(config);
+        Renderer::new().render(app.last_size.unwrap(), &mut app);
+        assert!(app.handle_key(Key::Char('q')));
+    }
+
+    #[test]
+    fn exited_process_does_not_transfer_selection_to_its_replacement_row() {
+        let mut app = app();
+        let mut sample = Sample::default();
+        for pid in [41, 42] {
+            sample.processes.push(ProcessSample {
+                pid,
+                state: 'S',
+                start_time: Some(10),
+                ..Default::default()
+            });
+        }
+        app.update(sample.clone());
+        let mut renderer = Renderer::new();
+        let size = app.last_size.unwrap();
+        renderer.render(size, &mut app);
+        app.handle_key(Key::Down);
+        let pid = app.selected_pid().unwrap();
+        sample.processes.retain(|p| p.pid != pid);
+        app.update(sample);
+        renderer.render(size, &mut app);
+        app.handle_key(Key::Char('t'));
+        assert_eq!(app.overlay, Overlay::None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_confirmation_rechecks_identity_without_a_background_update() {
+        let mut app = app();
+        app.config.set_value("background_update", "false");
+        let pid = std::process::id();
+        app.sample.processes.push(ProcessSample {
+            pid,
+            start_time: Some(u128::MAX),
+            state: 'R',
+            ..Default::default()
+        });
+        app.visible_pids.push(pid);
+        app.process_selected = true;
+        // Signal zero checks our own PID without delivering a signal.
+        app.open_signal(0);
+        assert!(!app.should_collect());
+        app.handle_key(Key::Enter);
+        assert_eq!(
+            app.overlay,
+            Overlay::OperationError {
+                operation: Operation::Signal,
+                errno: 3
+            }
+        );
+        app.handle_key(Key::Escape);
+        app.sample.processes[0].start_time = Some(crate::collect::process_start_time(pid).unwrap());
+        app.open_signal(0);
+        assert_eq!(app.overlay, Overlay::Signal { pid, signal: 0 });
+        app.handle_key(Key::Enter);
+        assert_eq!(app.overlay, Overlay::None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invisible_confirmation_cannot_be_accepted() {
+        let mut app = app();
+        let dialog = Overlay::Signal {
+            pid: std::process::id(),
+            signal: 0,
+        };
+        app.overlay = dialog;
+        Renderer::new().render(Size { cols: 40, rows: 10 }, &mut app);
+        app.handle_key(Key::Enter);
+        assert_eq!(app.overlay, dialog);
+        app.handle_key(Key::Escape);
+        assert_eq!(app.overlay, Overlay::None);
+    }
+
+    #[test]
     fn dead_process_shortcuts_cannot_open_process_operations() {
         for key in ['t', 'k', 's', 'N', 'F'] {
             let mut app = app();
@@ -12707,41 +13009,33 @@ mod tests {
 
     #[test]
     fn pending_process_operations_expire_when_the_target_exits() {
-        for (overlay, operation) in [
-            (
-                Overlay::Signal {
-                    pid: 42,
-                    signal: 15,
-                },
-                Operation::Signal,
-            ),
-            (
-                Overlay::SignalChoose {
-                    pid: 42,
-                    selected: 9,
-                },
-                Operation::Signal,
-            ),
-            (Overlay::Renice { pid: 42, value: 0 }, Operation::Renice),
+        for (key, operation) in [
+            ('t', Operation::Signal),
+            ('s', Operation::Signal),
+            ('N', Operation::Renice),
         ] {
             for paused in [false, true] {
                 let mut app = app();
                 app.update(Sample {
                     processes: vec![ProcessSample {
                         pid: 42,
+                        start_time: Some(10),
                         state: 'S',
                         ..ProcessSample::default()
                     }],
                     ..Sample::default()
                 });
                 app.config.pause_processes = paused;
-                app.overlay = overlay;
+                app.visible_pids.push(42);
+                app.handle_key(Key::Home);
+                app.handle_key(Key::Char(key));
+                assert_ne!(app.overlay, Overlay::None);
                 app.update(Sample::default());
                 assert_eq!(
                     app.overlay,
                     Overlay::OperationError {
                         operation,
-                        errno: if cfg!(windows) { 1168 } else { 3 },
+                        errno: PROCESS_NOT_FOUND,
                     }
                 );
             }
@@ -12777,8 +13071,10 @@ mod tests {
 
         app.overlay = Overlay::SignalChoose {
             pid: u32::MAX,
-            selected: 15,
+            selected: 0,
         };
+        app.handle_key(Key::Char('1'));
+        app.handle_key(Key::Char('5'));
         renderer.render(size, &mut app);
         let signal = app
             .signal_choice_hitboxes
@@ -12799,6 +13095,7 @@ mod tests {
                 selected: 9
             }
         );
+        assert!(app.signal_buffer.is_empty());
     }
 
     #[test]
@@ -13602,6 +13899,27 @@ mod tests {
     }
 
     #[test]
+    fn reversed_sort_preserves_tied_rows_across_redraws() {
+        let mut app = app();
+        app.config.process_sort = ProcessSort::CpuDirect;
+        app.config.process_reversed = true;
+        app.sample.processes = (1..=4)
+            .map(|pid| ProcessSample {
+                pid,
+                cpu: if pid == 4 { 0.0 } else { 10.0 },
+                ..Default::default()
+            })
+            .collect();
+        let mut renderer = Renderer::new();
+        let size = app.last_size.unwrap();
+        renderer.render(size, &mut app);
+        let order = app.visible_pids.clone();
+        assert_eq!(order[0], 4);
+        renderer.render(size, &mut app);
+        assert_eq!(app.visible_pids, order);
+    }
+
+    #[test]
     fn cpu_direct_keeps_previous_order_for_equal_usage_like_btop_stable_sort() {
         let mut app = app();
         app.config.process_sort = ProcessSort::CpuDirect;
@@ -13750,6 +14068,33 @@ mod tests {
             listed.last().map(|(_, depth)| *depth),
             Some(DEPTH as usize - 1)
         );
+    }
+
+    #[test]
+    fn tree_auto_collapse_uses_the_displayed_snapshot_on_entry() {
+        let mut app = app();
+        app.config.set_value("proc_tree_auto_collapse", "2");
+        app.sample.processes = [(1, 0), (2, 1), (3, 2), (4, 3), (5, 3)]
+            .into_iter()
+            .map(|(pid, parent)| ProcessSample {
+                pid,
+                parent,
+                ..Default::default()
+            })
+            .collect();
+        let mut renderer = Renderer::new();
+        let size = app.last_size.unwrap();
+        renderer.render(size, &mut app);
+        app.handle_key(Key::Char('u'));
+        app.handle_key(Key::Char('e'));
+        renderer.render(size, &mut app);
+        assert_eq!(app.visible_pids, [1, 2, 3]);
+        app.handle_key(Key::End);
+        renderer.render(size, &mut app);
+        app.handle_key(Key::Char('+'));
+        app.update(app.sample.clone());
+        renderer.render(size, &mut app);
+        assert_eq!(app.visible_pids.len(), 5);
     }
 
     #[test]
@@ -14089,6 +14434,110 @@ mod tests {
             " │ [+]─"
         );
         assert_eq!(collapsed_marker.pid, 4);
+    }
+
+    #[test]
+    fn growing_the_process_panel_fills_rows_above_the_selection() {
+        let mut app = app();
+        app.config.set_value("shown_boxes", "proc");
+        app.sample.processes = (1..=20)
+            .map(|pid| ProcessSample {
+                pid,
+                ..Default::default()
+            })
+            .collect();
+        let mut renderer = Renderer::new();
+        app.handle_key(Key::End);
+        renderer.render(Size { cols: 90, rows: 16 }, &mut app);
+        let selected = app.selected_pid().unwrap();
+        assert!(app.process_offset > 0);
+        renderer.render(Size { cols: 90, rows: 30 }, &mut app);
+        assert_eq!(app.process_hitboxes.len(), 20);
+        assert_eq!(app.selected_pid(), Some(selected));
+    }
+
+    #[test]
+    fn end_key_updates_detail_controls_before_the_next_click() {
+        let mut app = app();
+        app.config.set_value("shown_boxes", "proc");
+        app.config.set_value("proc_sorting", "pid");
+        app.config.set_value("proc_follow_detailed", "false");
+        app.sample.processes = (1..=2)
+            .map(|pid| ProcessSample {
+                pid,
+                ..Default::default()
+            })
+            .collect();
+        let size = app.last_size.unwrap();
+        let mut renderer = Renderer::new();
+        renderer.render(size, &mut app);
+        app.handle_key(Key::Home);
+        app.handle_key(Key::Enter);
+        renderer.render(size, &mut app);
+        app.handle_key(Key::End);
+        renderer.render(size, &mut app);
+        assert_ne!(app.detailed_pid, app.selected_pid());
+        assert!(
+            !app.process_control_hitboxes
+                .iter()
+                .any(|hit| { hit.y == 0 && hit.action == ProcessControlAction::Info })
+        );
+    }
+
+    #[test]
+    fn pause_and_follow_status_do_not_cover_selectable_rows() {
+        for paused in [true, false] {
+            let mut app = app();
+            app.config.set_value("shown_boxes", "proc");
+            app.config.set_value("proc_sorting", "pid");
+            app.sample.processes = (1..=25)
+                .map(|pid| ProcessSample {
+                    pid,
+                    name: format!("worker{pid}"),
+                    ..Default::default()
+                })
+                .collect();
+            let mut renderer = Renderer::new();
+            let size = Size { cols: 90, rows: 16 };
+            renderer.render(size, &mut app);
+            app.handle_key(Key::End);
+            renderer.render(size, &mut app);
+            app.handle_key(Key::Char(if paused { 'u' } else { 'F' }));
+            renderer.render(size, &mut app);
+            let mut canvas = Canvas::new(90, 16);
+            draw_processes(&mut canvas, Rect::new(0, 0, 90, 16), &mut app);
+            let last = app.process_hitboxes.last().unwrap();
+            assert_eq!(last.pid, 1);
+            assert!(
+                canvas_row(&canvas, last.y).contains("worker1"),
+                "paused={paused}"
+            );
+            assert_eq!(app.process_page_rows(), app.process_hitboxes.len());
+            assert!(app.process_hitboxes.iter().all(|hit| hit.y < 14));
+        }
+    }
+
+    #[test]
+    fn hidden_tree_selection_does_not_intercept_update_shortcuts() {
+        let mut app = app();
+        app.config.set_value("shown_boxes", "cpu proc");
+        app.config.set_value("proc_tree", "true");
+        app.sample.processes.push(ProcessSample {
+            pid: 42,
+            ..Default::default()
+        });
+        let mut renderer = Renderer::new();
+        let size = app.last_size.unwrap();
+        renderer.render(size, &mut app);
+        app.handle_key(Key::Home);
+        app.handle_key(Key::Char('4'));
+        renderer.render(size, &mut app);
+        let before = app.config.update_ms;
+        app.handle_key(Key::Char('-'));
+        assert_eq!(app.config.update_ms, before - 100);
+        assert!(app.collapsed_processes.is_empty());
+        app.handle_key(Key::Char('+'));
+        assert_eq!(app.config.update_ms, before);
     }
 
     #[test]

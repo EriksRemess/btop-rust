@@ -442,6 +442,31 @@ fn gpu_rows_keep_native_column_order_and_telemetry_at_small_widths() {
 }
 
 #[test]
+fn gpu_rows_with_equal_usage_keep_their_order_across_samples() {
+    let mut app = app();
+    app.config.set_value("gpu_proc_sorting", "gpu usage");
+    render(&mut app);
+    let order = app.gpu_process_panel.visible.clone();
+    let mut sample = app.sample.clone();
+    sample.processes.reverse();
+    app.update(sample);
+    render(&mut app);
+    assert_eq!(app.gpu_process_panel.visible, order);
+}
+
+#[test]
+fn reloading_a_hidden_gpu_filter_releases_input_even_in_a_small_window() {
+    let mut app = app();
+    render(&mut app);
+    app.handle_key(Key::Tab);
+    app.handle_key(Key::Char('f'));
+    assert!(app.gpu_process_panel.editing_filter);
+    app.replace_config(Config::default());
+    Renderer::new().render(Size { cols: 40, rows: 10 }, &mut app);
+    assert!(app.handle_key(Key::Char('q')));
+}
+
+#[test]
 fn gpu_filter_tree_and_sort_preserve_unknown_readings() {
     for sort in [ProcessSort::GpuMemory, ProcessSort::GpuUsage] {
         for reversed in [false, true] {
@@ -514,6 +539,142 @@ fn gpu_actions_and_details_stay_in_the_gpu_panel() {
     app.handle_key(Key::Enter);
     assert!(app.gpu_process_panel.detail.is_some());
     assert!(!app.config.shown[3]);
+}
+
+#[test]
+fn paused_navigation_can_inspect_a_different_row_and_resume_following() {
+    for gpu in [false, true] {
+        let mut app = app();
+        render(&mut app);
+        if gpu {
+            app.handle_key(Key::Tab);
+        }
+        app.handle_key(Key::Home);
+        let first = app.selected_pid().unwrap();
+        app.handle_key(Key::Char('F'));
+        app.handle_key(Key::Char('u'));
+        render(&mut app);
+        app.handle_key(Key::Down);
+        let second = app.selected_pid().unwrap();
+        assert_ne!(first, second);
+        render(&mut app);
+        assert_eq!(app.selected_pid(), Some(second), "gpu={gpu}");
+        app.handle_key(Key::Char('u'));
+        render(&mut app);
+        assert_eq!(app.selected_pid(), Some(first), "gpu={gpu}");
+    }
+}
+
+#[test]
+fn gpu_details_can_be_closed_immediately_after_selected_row_goes_idle() {
+    let mut app = app();
+    render(&mut app);
+    app.handle_key(Key::Tab);
+    app.handle_key(Key::Home);
+    app.handle_key(Key::Enter);
+    app.handle_key(Key::End);
+    render(&mut app);
+    assert_eq!(app.selected_pid(), Some(21));
+    let mut sample = app.sample.clone();
+    sample
+        .processes
+        .iter_mut()
+        .find(|p| p.pid == 21)
+        .unwrap()
+        .gpu = Usage::default();
+    app.update(sample);
+    render(&mut app);
+    let panel = &app.gpu_process_panel;
+    assert!(!panel.has_selection);
+    let hide = panel
+        .controls
+        .iter()
+        .find(|hit| hit.y == panel.area.unwrap().y && hit.action == ProcessControlAction::Info)
+        .expect("detail can be closed on the same frame");
+    app.handle_mouse(0, hide.start, hide.y, true);
+    assert!(app.gpu_process_panel.detail.is_none());
+}
+
+#[test]
+fn gpu_details_show_the_parent_from_the_same_snapshot() {
+    let mut app = app();
+    app.config.pause_processes = true;
+    let mut sample = app.sample.clone();
+    sample.processes[0].name = "newparent".into();
+    app.update(sample);
+    render(&mut app);
+    app.handle_key(Key::Tab);
+    app.handle_key(Key::Home);
+    app.handle_key(Key::Down);
+    assert_eq!(app.selected_pid(), Some(20));
+    app.handle_key(Key::Enter);
+    let mut canvas = Canvas::new(150, 20);
+    let processes = app.gpu_process_panel.listed_processes(&app.config);
+    draw_gpu_process_panel(&mut canvas, Rect::new(0, 0, 150, 20), &mut app, processes);
+    assert!(row(&canvas, 2).contains("newparent"), "{}", row(&canvas, 2));
+}
+
+#[test]
+fn paused_graphs_freeze_and_resuming_requests_a_fresh_sample() {
+    let mut app = app();
+    let sample = app.sample.clone();
+    render(&mut app);
+    app.handle_key(Key::Home);
+    app.handle_key(Key::Enter);
+    app.handle_key(Key::Tab);
+    app.handle_key(Key::Home);
+    app.handle_key(Key::Enter);
+    assert!(app.take_collection_request());
+    app.update(sample.clone());
+    let lengths = |app: &AppState| {
+        [
+            app.process_cpu_histories[&30].len(),
+            app.detailed_cpu_history.len(),
+            app.detailed_memory_history.len(),
+            app.gpu_process_panel.cpu_histories[&30].len(),
+            app.gpu_process_panel.detail_cpu_history.len(),
+            app.gpu_process_panel.detail_memory_history.len(),
+        ]
+    };
+    let before = lengths(&app);
+    assert!(before.iter().all(|length| *length > 0));
+    app.handle_key(Key::Char('u'));
+    app.handle_key(Key::Tab);
+    app.handle_key(Key::Char('u'));
+    app.update(sample);
+    assert_eq!(lengths(&app), before);
+    for _ in 0..2 {
+        app.handle_key(Key::Char('u'));
+        assert!(app.take_collection_request());
+        app.handle_key(Key::Tab);
+    }
+}
+
+#[test]
+fn gpu_tree_graphs_include_ancestors_on_the_first_sample() {
+    let sample = app().sample;
+    let mut config = Config::default();
+    config.set_value("shown_boxes", "gpu_proc");
+    config.set_value("gpu_proc_tree", "true");
+    let mut app = AppState::new(config);
+    app.update(sample);
+    render(&mut app);
+    assert!(app.gpu_process_panel.visible.contains(&10));
+    assert!(app.gpu_process_panel.cpu_histories.contains_key(&10));
+}
+
+#[test]
+fn hidden_gpu_panel_does_not_collect_a_second_process_list() {
+    let sample = app().sample;
+    let mut app = AppState::new(Config::default());
+    app.update(sample.clone());
+    assert!(app.gpu_processes_available());
+    assert!(app.gpu_process_panel.processes.is_empty());
+    app.handle_key(Key::Char('v'));
+    assert!(app.take_collection_request());
+    app.update(sample);
+    render(&mut app);
+    assert_eq!(app.gpu_process_panel.visible, [30, 20, 21]);
 }
 
 #[test]
@@ -606,6 +767,25 @@ fn gpu_panel_layout_reserves_space_and_recovers_from_tiny_sizes() {
         renderer.render(minimum, &mut app);
         assert!(app.gpu_process_panel.area.is_some());
     }
+}
+
+#[test]
+fn gpu_tree_without_a_selection_leaves_update_shortcuts_available() {
+    let mut app = app();
+    app.config.set_value("gpu_proc_tree", "true");
+    render(&mut app);
+    app.handle_key(Key::Tab);
+    let before = app.config.update_ms;
+    app.handle_key(Key::Char('+'));
+    assert_eq!(app.config.update_ms, before + 100);
+    app.handle_key(Key::Home);
+    app.handle_key(Key::Char('-'));
+    assert_eq!(app.config.update_ms, before + 100);
+    assert!(
+        app.gpu_process_panel
+            .collapsed
+            .contains(&app.selected_pid().unwrap())
+    );
 }
 
 #[test]
@@ -711,6 +891,58 @@ fn hiding_or_shrinking_gpu_panel_cancels_its_scrollbar_drag() {
         assert!(!app.gpu_process_focus, "shrink={shrink}");
         assert!(app.process_selected);
     }
+}
+
+#[test]
+fn gpu_operations_use_the_live_identity_when_regular_rows_are_frozen() {
+    let mut app = app();
+    app.config.pause_processes = true;
+    let mut next = app.sample.clone();
+    let replacement = next.processes.iter_mut().find(|p| p.pid == 30).unwrap();
+    replacement.start_time = Some(99);
+    replacement.name = "replacement".into();
+    app.update(next.clone());
+    render(&mut app);
+    app.handle_key(Key::Tab);
+    app.handle_key(Key::Home);
+    assert_eq!(app.selected_pid(), Some(30));
+    app.handle_key(Key::Char('u'));
+    for key in ['t', 's', 'N'] {
+        app.handle_key(Key::Char(key));
+        let dialog = app.overlay;
+        let mut canvas = Canvas::new(100, 30);
+        match dialog {
+            Overlay::Signal { pid, signal } => draw_signal(&mut canvas, &mut app, pid, signal),
+            Overlay::SignalChoose { pid, selected } => {
+                draw_signal_chooser(&mut canvas, &mut app, pid, selected)
+            }
+            Overlay::Renice { pid, value } => draw_renice(&mut canvas, &app, pid, value),
+            _ => panic!("missing dialog for {key}"),
+        }
+        assert!(canvas.finish().contains("replacement"), "{key}");
+        app.update(next.clone());
+        assert_eq!(app.overlay, dialog);
+        app.handle_key(Key::Escape);
+    }
+}
+
+#[test]
+fn gpu_operation_expires_when_a_new_row_in_a_paused_panel_is_reused() {
+    let mut app = app();
+    app.config.pause_processes = true;
+    let mut sample = app.sample.clone();
+    sample.processes.push(process(40, 0, Some(8_388_608), true));
+    app.update(sample.clone());
+    render(&mut app);
+    app.handle_key(Key::Tab);
+    app.handle_key(Key::Home);
+    app.handle_key(Key::Char('u'));
+    app.handle_key(Key::Char('t'));
+    assert!(matches!(app.overlay, Overlay::Signal { pid: 40, .. }));
+    app.config.pause_processes = false;
+    sample.processes.last_mut().unwrap().start_time = Some(20);
+    app.update(sample);
+    assert!(matches!(app.overlay, Overlay::OperationError { .. }));
 }
 
 #[test]

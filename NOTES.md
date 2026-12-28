@@ -18,6 +18,10 @@ no runtime crate dependencies.
 
 ## Platform notes
 
+Before sending a signal or changing priority, btoprs checks the process
+start time against the selected row. It cancels the action if the process
+has exited, the PID has been reused, or the start time is unavailable.
+
 ### Linux
 
 Linux data comes from procfs, sysfs, perf events, and dynamically loaded GPU

@@ -793,6 +793,27 @@ fn primary_network_interface() -> Option<String> {
     None
 }
 
+fn read_bsd_info(pid: c_int, bsd: &mut ProcBsdInfo) -> bool {
+    (unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDTBSDINFO,
+            0,
+            (bsd as *mut ProcBsdInfo).cast(),
+            mem::size_of::<ProcBsdInfo>() as c_int,
+        )
+    }) == mem::size_of::<ProcBsdInfo>() as c_int
+}
+
+fn bsd_start_time(bsd: &ProcBsdInfo) -> u128 {
+    u128::from(bsd.start_seconds) * 1_000_000 + u128::from(bsd.start_microseconds)
+}
+
+pub(super) fn process_start_time(pid: u32) -> Option<u128> {
+    let mut bsd = ProcBsdInfo::default();
+    read_bsd_info(pid.try_into().ok()?, &mut bsd).then(|| bsd_start_time(&bsd))
+}
+
 pub(super) fn collect_processes(
     collector: &mut Collector,
     total_delta: u64,
@@ -838,15 +859,7 @@ pub(super) fn collect_processes(
     let mut argument_buffer = vec![0_u8; argument_limit];
     for pid in pids.into_iter().filter(|pid| *pid > 0) {
         let mut bsd = ProcBsdInfo::default();
-        let got_full_bsd = unsafe {
-            proc_pidinfo(
-                pid,
-                PROC_PIDTBSDINFO,
-                0,
-                (&mut bsd as *mut ProcBsdInfo).cast(),
-                mem::size_of::<ProcBsdInfo>() as c_int,
-            )
-        } == mem::size_of::<ProcBsdInfo>() as c_int;
+        let got_full_bsd = read_bsd_info(pid, &mut bsd);
         if !got_full_bsd {
             // macOS denies the full BSD record for a number of protected
             // processes, but still exposes the short record. Keep those
@@ -894,9 +907,7 @@ pub(super) fn collect_processes(
         };
         let counters = ProcessCounters {
             ticks: cpu_time,
-            start_time: got_full_bsd.then_some(
-                u128::from(bsd.start_seconds) * 1_000_000 + u128::from(bsd.start_microseconds),
-            ),
+            start_time: got_full_bsd.then(|| bsd_start_time(&bsd)),
         };
         let delta = if got_task {
             next_times.insert(pid as u32, counters);

@@ -304,13 +304,13 @@ fn theme_directories(custom_dir: Option<&Path>) -> Vec<PathBuf> {
     }
     if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME").filter(|path| !path.is_empty()) {
         directories.push(Path::new(&config_home).join("btop/themes"));
-    } else if let Some(home) = std::env::var_os("HOME") {
+    } else if let Some(home) = std::env::var_os("HOME").filter(|path| !path.is_empty()) {
         directories.push(Path::new(&home).join(".config/btop/themes"));
     }
     if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|path| !path.is_empty()) {
         directories.push(Path::new(&data_home).join("btoprs/themes"));
         directories.push(Path::new(&data_home).join("btop/themes"));
-    } else if let Some(home) = std::env::var_os("HOME") {
+    } else if let Some(home) = std::env::var_os("HOME").filter(|path| !path.is_empty()) {
         directories.push(Path::new(&home).join(".local/share/btoprs/themes"));
         directories.push(Path::new(&home).join(".local/share/btop/themes"));
     }
@@ -764,13 +764,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn empty_home_does_not_use_the_working_directory() {
+        crate::tests::with_empty_env(
+            "theme::tests::empty_home_does_not_use_the_working_directory",
+            &["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"],
+            || {
+                assert!(theme_directories(None).iter().all(|dir| dir.is_absolute()));
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn empty_xdg_uses_home() {
-        crate::tests::with_empty_env("theme::tests::empty_xdg_uses_home", "XDG_DATA_HOME", || {
-            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-            let directories = theme_directories(None);
-            assert!(directories.contains(&home.join(".local/share/btoprs/themes")));
-            assert!(!directories.contains(&PathBuf::from("btoprs/themes")));
-        });
+        crate::tests::with_empty_env(
+            "theme::tests::empty_xdg_uses_home",
+            &["XDG_DATA_HOME"],
+            || {
+                let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+                let directories = theme_directories(None);
+                assert!(directories.contains(&home.join(".local/share/btoprs/themes")));
+                assert!(!directories.contains(&PathBuf::from("btoprs/themes")));
+            },
+        );
     }
 
     #[test]

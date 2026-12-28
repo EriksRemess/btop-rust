@@ -45,6 +45,10 @@ without changing the original file. Use `btoprs --config <file>` to select a
 different configuration file. On Windows, the default settings file is
 `%APPDATA%\btoprs\btoprs.conf`.
 
+If the configuration path is a symlink or a special file, btoprs reads it
+and skips saving on exit. To persist changes, point `--config` at a writable
+regular file.
+
 See the [project notes](NOTES.md) for platform details and known limitations.
 
 ## License
